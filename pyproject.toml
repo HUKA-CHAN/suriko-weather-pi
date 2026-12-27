@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "suriko-weather-pi"
+version = "0.1.0"
+description = "3COINSスマホ用サブモニターをお天気モニターにする Raspberry Pi 向けプロジェクト"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["Pillow>=10"]
+
+[project.optional-dependencies]
+usb = ["pyusb>=1.2"]
+
+[project.scripts]
+suriko-weather = "suriko_weather.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

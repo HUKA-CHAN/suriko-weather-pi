@@ -1,0 +1,15 @@
+[Unit]
+Description=Suriko weather monitor (3COINS sub monitor)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/suriko-weather-pi
+ExecStart=/home/pi/suriko-weather-pi/.venv/bin/suriko-weather --transport usb --out-dir /tmp/suriko-weather-out
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

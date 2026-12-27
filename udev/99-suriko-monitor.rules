@@ -1,0 +1,2 @@
+# 3COINS スマホ用サブモニター (Elfcast) を一般ユーザーで開けるようにする
+SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", ATTR{idProduct}=="12ad", MODE="0660", GROUP="plugdev", TAG+="uaccess"
