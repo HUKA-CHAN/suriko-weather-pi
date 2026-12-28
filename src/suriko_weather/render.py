@@ -265,10 +265,67 @@ def render_quake(quake: Earthquake | None,
                    font=_font(13), fill=FG)
             yy += 20
 
-    footer = "出典:気象庁"
+    footer = f"出典:{quake.source}"
     if quake.report_time:
         footer += f" {quake.report_time:%m/%d %H:%M}発表"
-    _center(d, 270, footer, _font(12), MUTED)
+    footer_size = next((s for s in (12, 11, 10)
+                        if _text_w(d, footer, _font(s)) <= WIDTH - 24), 10)
+    _center(d, 270, footer, _font(footer_size), MUTED)
+    return img
+
+
+def render_eew(eew) -> Image.Image:
+    """緊急地震速報の割り込みページ（Wolfx経由・気象庁発表）。"""
+    img = Image.new("RGB", (WIDTH, HEIGHT), (64, 10, 10))
+    d = ImageDraw.Draw(img)
+    title = eew.title or "緊急地震速報"
+    if eew.is_cancel:
+        title = "緊急地震速報（取消）"
+    d.rectangle([0, 0, WIDTH, 48], fill=(190, 30, 24))
+    title_size = next((s for s in (21, 19, 17)
+                       if _text_w(d, title, _font(s)) <= WIDTH - 32), 17)
+    _center(d, 8, title, _font(title_size))
+    serial = f"第{eew.serial}報" if eew.serial else ""
+    when = (f"{eew.announced_time:%H:%M:%S}発表"
+            if eew.announced_time else "")
+    _center(d, 54, " ".join(x for x in (serial, when) if x),
+            _font(15), (255, 210, 200))
+    hypo = eew.hypocenter or "震源調査中"
+    hypo_size = next((s for s in (24, 22, 20, 18, 16)
+                      if _text_w(d, hypo, _font(s)) <= WIDTH - 36), 16)
+    _center(d, 80, hypo, _font(hypo_size))
+
+    # 左: 最大予測震度バッジ / 右: M・深さ
+    color = _intensity_color(eew.max_intensity)
+    cx, cy, r = 58, 158, 40
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color, width=4)
+    _center_at(d, cx, cy - 30, "最大予測震度", _font(12), (255, 210, 200))
+    label = intensity_label(eew.max_intensity)
+    _center_at(d, cx, cy - 12, label,
+               _font(34 if len(label) == 1 else 27), color)
+    rx = 112
+    if eew.magnitude:
+        d.text((rx, 124), f"M{eew.magnitude}", font=_font(26), fill=FG)
+    if eew.depth_label:
+        d.text((rx, 158), f"深さ {eew.depth_label}",
+               font=_font(16), fill=(255, 210, 200))
+    if eew.is_final and not eew.is_cancel:
+        d.text((rx, 182), "最終報", font=_font(16), fill=ACCENT)
+    if eew.is_training:
+        d.text((rx, 182), "訓練", font=_font(16), fill=ACCENT)
+
+    # 警報・予報対象地域（上位4件）
+    if eew.warn_areas:
+        yy = 205
+        for area in eew.warn_areas[:4]:
+            text = f"{area.name} 震度{area.shindo_label}"
+            if area.kind:
+                text += f"（{area.kind}）"
+            size = next((s for s in (13, 12)
+                         if _text_w(d, text, _font(s)) <= WIDTH - 36), 12)
+            d.text((18, yy), text, font=_font(size), fill=FG)
+            yy += 15
+    _center(d, 270, "出典:気象庁（Wolfx経由）", _font(12), (255, 210, 200))
     return img
 
 

@@ -19,16 +19,41 @@ Touch Lab の記事「3COINSの『スマホ用サブモニター』をお天気�
 予報は30分ごとに気象庁から再取得します。発表から24時間を過ぎた予報は
 表示せず「新しい予報を取得できません」と出します。
 
-地震情報は60秒ごとに気象庁の地震一覧JSONを確認し、新しい地震
+地震情報は Touch Lab 第7回と同じ経路で受け取ります。観測された
+震度・震源は **P2P地震情報**（WebSocket `wss://api.p2pquake.net/v2/ws`
+の code=551 を即時受信。初期表示とフォールバックに HTTP履歴
+`https://api.p2pquake.net/v2/history?codes=551`、さらに失敗時は
+気象庁ホームページの地震一覧JSONを使います）。新しい地震
 （既定: 最大震度3以上）があれば地震ページを60秒間割り込み表示します
 （見出しが赤い「新しい地震」になります）。同じ地震でも後続発表で
 震度が上がれば再び割り込みます。起動時点で古い地震では割り込みません。
 
-注意: これは発表済み情報のポーリング表示で、**緊急地震速報の代わりには
-なりません**。Touch Lab 第7回のような速報の即時受信（P2P地震情報・Wolfx
-経由）ではなく、気象庁ホームページの地震一覧JSON
-（https://www.jma.go.jp/bosai/quake/data/list.json ）を使っています。
-震度分布も地図ではなく都道府県単位の簡易表示です。
+**緊急地震速報**は **Wolfx**（WebSocket `wss://ws-api.wolfx.jp/jma_eew`）
+から受信し、最優先で割り込み表示します（赤い画面に震源・最大予測
+震度・警報/予報対象地域。続報ごとに表示を更新して延長し、最終報・
+取消は短く表示して戻ります。訓練電文は表示しません）。
+
+注意: P2P地震情報・Wolfx とも気象庁発表を中継する非公式サービスで、
+遅延・欠落・誤りの可能性があります。**公式の警報・避難情報の代わりには
+なりません**。緊急時の判断は気象庁・自治体・NHK等の公式発表で行って
+ください。震度分布は地図ではなく都道府県単位の簡易表示です。
+
+### P2P地震情報・Wolfx の利用条件（2026-12-28確認）
+
+- P2P地震情報: 商用・非商用とも無償
+  （https://www.p2pquake.net/develop/json_api_v2/ ）。
+  レート制限は HTTP履歴 60回/分、WebSocket 2接続（いずれもIPごと）。
+  本プロジェクトは WebSocket 1接続＋60秒ごとの履歴確認のみで、
+  同一電文は id で重複を除きます。
+- Wolfx: 商用・非商用とも無料（https://wolfx.jp/legal/terms ）。
+  データを他者へ提供する場合は出典として Wolfx Project の明記が
+  必要で、本プロジェクトは画面フッターに「出典:気象庁（Wolfx経由）」
+  と表示します。気象庁発表については Wolfx は配信経路であり、
+  発表元と区別します。自分・家庭内向けの表示は個別許可不要ですが、
+  中央受信したデータを元に他者へ継続的に速報を配信する独立サービスや、
+  代替となる公開API・ミラーを作る場合は事前許可が必要です。
+  接続は使い回し、短時間の再接続を繰り返さないでください
+  （https://wolfx.jp/docs/websocket ）。
 
 ## ⚠ 買う前に読んでください（重要）
 
@@ -98,7 +123,8 @@ python3 -m venv .venv
 
 ```bash
 .venv/bin/suriko-weather --sample --once --out-dir out
-# out/page0.png 〜 page3.png（page3が地震）、page*.h264、packets.bin ができる
+# out/page0.png 〜 page4.png（page3が地震、page4が緊急地震速報サンプル）、
+# page*.h264、packets.bin ができる
 ```
 
 気象庁から実際に取得して確認する:
@@ -122,7 +148,10 @@ python3 -m venv .venv
 `--quake-alert-min-intensity`（割り込み下限、既定3。`5-` 等も可）、
 `--quake-alert-seconds`（割り込み表示時間、既定60秒）、
 `--quake-local-pref-code`（地元都道府県、既定12=千葉県）、
-`--no-quake`（地震ページなし）。
+`--no-quake`（地震ページなし）、
+`--eew-seconds`（緊急地震速報の割り込み表示時間、既定60秒）、
+`--no-eew`（緊急地震速報を受信・表示しない）、
+`--no-realtime`（WebSocket購読をせずポーリングのみ）。
 
 常駐させる場合は同梱の systemd ユニットを調整して使ってください
 （`systemd/suriko-weather.service`。ユーザー名とパスは環境に合わせて変更）。
@@ -131,11 +160,15 @@ python3 -m venv .venv
 
 ```
 気象庁JSON ──> jma.py（予報の取得・解析、30分ごと）
-           ├─> quake.py（地震一覧の取得・統合、60秒ごと）
-           └─> render.py（Pillow で 240×296 を天気3＋地震1ページ描画）
-               └─> encoder.py（ffmpeg / libx264 でキーフレーム化、avcC組み立て）
-                   └─> transport.py（FileTransport=ダンプ / UsbTransport=PyUSB）
-                       └─> protocol.py（ping→cwpa→cvrp→sprp→clok/time→tbas/tjmp/srat→feed）
+P2P地震情報 ─> quake.py（震度・震源。WebSocket即時受信＋HTTP履歴、
+               │          失敗時は気象庁JSONへフォールバック）
+Wolfx ───────> eew.py（緊急地震速報。WebSocket受信、最優先で割り込み）
+               wsclient.py（標準ライブラリのみのWebSocketクライアント、
+               │          再接続は5〜60秒バックオフ）
+               └─> render.py（Pillow で 240×296 を天気3＋地震＋速報描画）
+                   └─> encoder.py（ffmpeg / libx264 でキーフレーム化、avcC組み立て）
+                       └─> transport.py（FileTransport=ダンプ / UsbTransport=PyUSB）
+                           └─> protocol.py（ping→cwpa→cvrp→sprp→clok/time→tbas/tjmp/srat→feed）
 ```
 
 - 映像は 240×296 の H.264 キーフレームを 1fps で送ります。
@@ -149,14 +182,18 @@ python3 -m venv .venv
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-気象庁JSON（予報・地震）の解析、割り込み判定、描画サイズ、
-パケット組み立て、ffmpeg による
-H.264 化とファイル送信ダンプを確認します（実機は不要）。
+気象庁JSON（予報・地震）・P2P地震情報・Wolfx緊急地震速報の解析、
+割り込み判定、描画サイズ、WebSocketフレーム、パケット組み立て、
+ffmpeg による H.264 化とファイル送信ダンプを確認します（実機は不要）。
 
 ## 参考
 
 - Touch Lab: https://touchlab.jp/2026/12/3coins-sub-monitor-weather/
 - Touch Lab 第7回（地震情報モニター）: https://touchlab.jp/2026/12/3coins-sub-monitor-earthquake/
+- P2P地震情報 JSON API v2 仕様: https://www.p2pquake.net/develop/json_api_v2/
+- Wolfx Open API: https://wolfx.jp/docs/open-api
+- Wolfx WebSocket API: https://wolfx.jp/docs/websocket
+- Wolfx 利用規約: https://wolfx.jp/legal/terms
 - 気象庁 地震情報: https://www.jma.go.jp/bosai/map.html#elem=int&contents=earthquake_map
 - elf-monitor: https://github.com/msonrm/elf-monitor
 - quicktime_video_hack: https://github.com/danielpaulus/quicktime_video_hack

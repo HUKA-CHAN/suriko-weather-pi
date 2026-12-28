@@ -1,15 +1,21 @@
-"""気象庁の地震情報JSON取得と解析。
+"""地震情報（震度・震源）の取得と解析。
 
-出典データ: https://www.jma.go.jp/bosai/quake/data/list.json
-（気象庁ホームページが読み込んでいるJSON。仕様書のある公開APIでは
-ないため、形式・URLは予告なく変わる可能性がある。解析は欠けた項目に
-寛容にしてある。）
+主経路は Touch Lab 第7回と同じく P2P地震情報:
+  WebSocket: wss://api.p2pquake.net/v2/ws （code=551 が地震情報）
+  HTTP履歴:  https://api.p2pquake.net/v2/history?codes=551&limit=N
+  仕様: https://www.p2pquake.net/develop/json_api_v2/
+  商用・非商用とも無償。レート制限は /history 60回/分、
+  /ws 2接続（いずれもIPごと）。同一電文が複数回届くことがあるため
+  id で重複を除く。電文ごとに id は異なるので、同一地震の続報は
+  発生時刻（earthquake.time）で束ねる。
 
-一覧には同一の地震（eid）について「震度速報」「震源に関する情報」
-「震源・震度情報」が別々に並ぶため、eidごとに1件へ統合する。
+フォールバックは気象庁ホームページの地震一覧JSON:
+  https://www.jma.go.jp/bosai/quake/data/list.json
+（仕様書のある公開APIではないため、形式・URLは予告なく変わる
+可能性がある。同一eidの「震度速報」「震源に関する情報」
+「震源・震度情報」を1件へ統合する。）
 
-注意: これは発表済み情報のポーリング表示であり、緊急地震速報の
-代わりにはならない。
+緊急地震速報は eew.py（Wolfx経由）が担当する。
 """
 from __future__ import annotations
 
@@ -22,6 +28,8 @@ from datetime import datetime, timedelta
 from .jma import JST, USER_AGENT
 
 QUAKE_LIST_URL = "https://www.jma.go.jp/bosai/quake/data/list.json"
+P2P_WS_URL = "wss://api.p2pquake.net/v2/ws"
+P2P_HISTORY_URL = "https://api.p2pquake.net/v2/history?codes=551&limit={limit}"
 
 # 都道府県コード（JIS X 0401）→ 名前。一覧JSONの int[].code に対応。
 PREF_NAMES = {
@@ -82,6 +90,7 @@ class Earthquake:
     latitude: float | None = None
     longitude: float | None = None
     prefs: list[PrefIntensity] = field(default_factory=list)
+    source: str = "気象庁"     # 表示用出典（例: 気象庁（P2P地震情報経由））
 
     def local_intensity(self, pref_code: str = "12") -> str:
         """指定都道府県の最大震度。観測がなければ空文字。"""
@@ -164,12 +173,190 @@ def parse_quake_list(data: list) -> list[Earthquake]:
     return quakes
 
 
-def fetch_quakes(timeout: float = 20) -> list[Earthquake]:
+def fetch_quakes_jma(timeout: float = 20) -> list[Earthquake]:
+    """フォールバック: 気象庁ホームページの地震一覧JSON。"""
     req = urllib.request.Request(QUAKE_LIST_URL,
                                  headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     return parse_quake_list(data)
+
+
+# --- P2P地震情報 -----------------------------------------------------------
+
+_PREF_CODE_BY_NAME = {name: code for code, name in PREF_NAMES.items()}
+
+_P2P_ISSUE_TITLES = {
+    "ScalePrompt": "震度速報",
+    "Destination": "震源に関する情報",
+    "DetailScale": "震源・震度情報",
+    "Foreign": "遠地地震に関する情報",
+    "Other": "地震情報",
+}
+
+
+def scale_to_intensity(scale) -> str:
+    """P2Pの震度スケール（10=震度1 … 45=5弱, 50=5強, 70=7）を内部表記へ。
+
+    -1 等の不明値は空文字。46（5弱以上）等の端数は下側に寄せる。
+    """
+    try:
+        s = int(scale)
+    except (TypeError, ValueError):
+        return ""
+    for threshold, label in ((70, "7"), (60, "6+"), (55, "6-"),
+                             (50, "5+"), (45, "5-"), (40, "4"),
+                             (30, "3"), (20, "2"), (10, "1")):
+        if s >= threshold:
+            return label
+    return ""
+
+
+def _p2p_dt(s) -> datetime | None:
+    """P2Pの "2026/12/28 15:35:00"（JST。ミリ秒付きもあり）を変換。"""
+    s = str(s or "").strip()
+    for fmt in ("%Y/%m/%d %H:%M:%S.%f", "%Y/%m/%d %H:%M:%S",
+                "%Y/%m/%d %H:%M"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=JST)
+        except ValueError:
+            continue
+    return None
+
+
+def parse_p2p_message(data: dict) -> Earthquake | None:
+    """P2P地震情報 code=551 の電文1件を Earthquake へ。
+
+    同一地震の続報は発生時刻が同じなので、event_id は発生時刻から
+    作り、merge_quake() で束ねられるようにする。
+    """
+    if not isinstance(data, dict) or data.get("code") != 551:
+        return None
+    eq_data = data.get("earthquake") or {}
+    origin = _p2p_dt(eq_data.get("time"))
+    if origin is None:
+        return None
+    hypo = eq_data.get("hypocenter") or {}
+    issue = data.get("issue") or {}
+    try:
+        mag_f = float(hypo.get("magnitude"))
+        magnitude = f"{mag_f:.1f}" if mag_f > 0 else ""
+    except (TypeError, ValueError):
+        magnitude = ""
+    try:
+        depth = float(hypo.get("depth"))
+        depth_km = depth if depth >= 0 else None  # -1=不明、0=ごく浅い
+    except (TypeError, ValueError):
+        depth_km = None
+    prefs_by_code: dict[str, PrefIntensity] = {}
+    for point in data.get("points") or []:
+        if not isinstance(point, dict):
+            continue
+        name = str(point.get("pref", "") or "")
+        code = _PREF_CODE_BY_NAME.get(name, "")
+        inten = scale_to_intensity(point.get("scale"))
+        if not code or not inten:
+            continue
+        cur = prefs_by_code.get(code)
+        if cur is None:
+            prefs_by_code[code] = PrefIntensity(code, name, inten)
+        elif intensity_rank(inten) > intensity_rank(cur.max_intensity):
+            cur.max_intensity = inten
+    quake = Earthquake(
+        event_id="p2p:" + origin.strftime("%Y%m%d%H%M%S"),
+        report_time=_p2p_dt(issue.get("time")) or _p2p_dt(data.get("time")),
+        origin_time=origin,
+        title=_P2P_ISSUE_TITLES.get(str(issue.get("type", "")), "地震情報"),
+        hypocenter=str(hypo.get("name", "") or ""),
+        magnitude=magnitude,
+        max_intensity=scale_to_intensity(eq_data.get("maxScale")),
+        depth_km=depth_km,
+        latitude=hypo.get("latitude") if isinstance(
+            hypo.get("latitude"), (int, float)) else None,
+        longitude=hypo.get("longitude") if isinstance(
+            hypo.get("longitude"), (int, float)) else None,
+        prefs=sorted(prefs_by_code.values(),
+                     key=lambda p: (-intensity_rank(p.max_intensity), p.code)),
+        source="気象庁（P2P地震情報経由）",
+    )
+    return quake
+
+
+def merge_quake(base: Earthquake, incoming: Earthquake) -> Earthquake:
+    """同一地震の続報を base へ統合して返す（新しい情報で補完）。"""
+    if incoming.report_time and (base.report_time is None
+                                 or incoming.report_time >= base.report_time):
+        base.report_time = incoming.report_time
+        if incoming.title:
+            base.title = incoming.title
+    base.hypocenter = incoming.hypocenter or base.hypocenter
+    base.magnitude = incoming.magnitude or base.magnitude
+    if intensity_rank(incoming.max_intensity) > intensity_rank(base.max_intensity):
+        base.max_intensity = incoming.max_intensity
+    if incoming.depth_km is not None:
+        base.depth_km = incoming.depth_km
+    if incoming.latitude is not None:
+        base.latitude, base.longitude = incoming.latitude, incoming.longitude
+    by_code = {p.code: p for p in base.prefs}
+    for p in incoming.prefs:
+        cur = by_code.get(p.code)
+        if cur is None:
+            base.prefs.append(p)
+            by_code[p.code] = p
+        elif intensity_rank(p.max_intensity) > intensity_rank(cur.max_intensity):
+            cur.max_intensity = p.max_intensity
+    base.prefs.sort(key=lambda p: (-intensity_rank(p.max_intensity), p.code))
+    base.source = incoming.source or base.source
+    return base
+
+
+def merge_quakes(quakes: list[Earthquake],
+                 incoming: Earthquake) -> list[Earthquake]:
+    """incoming を一覧へ統合し、発生時刻の新しい順で返す。"""
+    for q in quakes:
+        if q.event_id == incoming.event_id:
+            merge_quake(q, incoming)
+            break
+    else:
+        quakes = quakes + [incoming]
+    quakes.sort(key=lambda q: q.origin_time or datetime.min.replace(tzinfo=JST),
+                reverse=True)
+    return quakes[:20]
+
+
+def parse_p2p_history(data: list) -> list[Earthquake]:
+    quakes: list[Earthquake] = []
+    seen_ids: set[str] = set()
+    for entry in data or []:
+        if not isinstance(entry, dict):
+            continue
+        mid = str(entry.get("id", "") or "")
+        if mid and mid in seen_ids:
+            continue
+        seen_ids.add(mid)
+        quake = parse_p2p_message(entry)
+        if quake is not None:
+            quakes = merge_quakes(quakes, quake)
+    return quakes
+
+
+def fetch_quakes_p2p(limit: int = 20, timeout: float = 20) -> list[Earthquake]:
+    req = urllib.request.Request(P2P_HISTORY_URL.format(limit=limit),
+                                 headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return parse_p2p_history(data)
+
+
+def fetch_quakes(timeout: float = 20) -> list[Earthquake]:
+    """P2P地震情報を主経路とし、失敗時は気象庁JSONへフォールバック。"""
+    try:
+        quakes = fetch_quakes_p2p(timeout=timeout)
+        if quakes:
+            return quakes
+    except Exception:
+        pass
+    return fetch_quakes_jma(timeout=timeout)
 
 
 def should_alert(seen: dict[str, int], quake: Earthquake,

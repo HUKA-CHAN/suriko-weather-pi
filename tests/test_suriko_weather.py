@@ -6,13 +6,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from suriko_weather import protocol as P
+from suriko_weather.eew import parse_wolfx_eew, sample_eew
 from suriko_weather.encoder import encode_image, split_annexb
 from suriko_weather.jma import parse_forecast, sample_forecast
 from suriko_weather.quake import (intensity_label, intensity_rank,
+                                  parse_p2p_history, parse_p2p_message,
                                   parse_quake_list, sample_quakes,
-                                  should_alert)
-from suriko_weather.render import HEIGHT, WIDTH, render_pages, render_quake
+                                  scale_to_intensity, should_alert)
+from suriko_weather.render import (HEIGHT, WIDTH, render_eew, render_pages,
+                                   render_quake)
 from suriko_weather.transport import FileTransport
+from suriko_weather.wsclient import encode_frame
 
 SAMPLE_JSON = [
     {
@@ -119,6 +123,101 @@ class TestQuake(unittest.TestCase):
             self.assertEqual(img.size, (WIDTH, HEIGHT))
         pages = render_pages(sample_forecast(), quakes=quakes)
         self.assertEqual(len(pages), 4)
+
+
+P2P_JSON = [
+    # 同一地震の続報: 震度速報（震源なし）→ 震源・震度情報
+    {"id": "aaa", "code": 551,
+     "earthquake": {"time": "2026/12/28 00:03:00", "maxScale": 30,
+                    "hypocenter": {"name": "", "magnitude": -1, "depth": -1}},
+     "issue": {"type": "ScalePrompt", "time": "2026/12/28 00:04:00"},
+     "points": [{"pref": "茨城県", "addr": "茨城県北部", "scale": 30,
+                 "isArea": True}]},
+    {"id": "bbb", "code": 551,
+     "earthquake": {"time": "2026/12/28 00:03:00", "maxScale": 45,
+                    "hypocenter": {"name": "茨城県沖", "magnitude": 4.1,
+                                   "depth": 60, "latitude": 36.4,
+                                   "longitude": 140.7}},
+     "issue": {"type": "DetailScale", "time": "2026/12/28 00:06:00"},
+     "points": [{"pref": "茨城県", "addr": "水戸市", "scale": 45,
+                 "isArea": False},
+                {"pref": "千葉県", "addr": "千葉市", "scale": 20,
+                 "isArea": False}]},
+    {"id": "bbb", "code": 551,  # 同一電文の重複配信
+     "earthquake": {"time": "2026/12/28 00:03:00", "maxScale": 45,
+                    "hypocenter": {"name": "茨城県沖", "magnitude": 4.1,
+                                   "depth": 60}},
+     "issue": {"type": "DetailScale", "time": "2026/12/28 00:06:00"},
+     "points": []},
+]
+
+WOLFX_EEW_JSON = {
+    "type": "jma_eew", "Title": "緊急地震速報（警報）",
+    "EventID": "20261228000330", "Serial": 3,
+    "AnnouncedTime": "2026/12/28 00:03:50",
+    "OriginTime": "2026/12/28 00:03:21",
+    "Hypocenter": "茨城県沖", "Magnitude": 5.2, "Depth": 50,
+    "MaxIntensity": "5弱", "isWarn": True, "isFinal": False,
+    "isCancel": False, "isTraining": False,
+    "WarnArea": [{"Chiiki": "茨城県北部", "Shindo1": "5弱",
+                  "Shindo2": "4", "Type": "警報", "Arrive": "到達予測"}],
+}
+
+
+class TestP2pQuake(unittest.TestCase):
+    def test_scale_to_intensity(self):
+        self.assertEqual(scale_to_intensity(10), "1")
+        self.assertEqual(scale_to_intensity(45), "5-")
+        self.assertEqual(scale_to_intensity(50), "5+")
+        self.assertEqual(scale_to_intensity(70), "7")
+        self.assertEqual(scale_to_intensity(-1), "")
+
+    def test_history_merges_followups_and_dedupes(self):
+        quakes = parse_p2p_history(P2P_JSON)
+        self.assertEqual(len(quakes), 1)
+        q = quakes[0]
+        self.assertEqual(q.hypocenter, "茨城県沖")
+        self.assertEqual(q.magnitude, "4.1")
+        self.assertEqual(q.max_intensity, "5-")
+        self.assertEqual(q.depth_km, 60)
+        self.assertEqual(q.local_intensity("12"), "2")
+        self.assertEqual(q.title, "震源・震度情報")
+        self.assertIn("P2P地震情報", q.source)
+
+    def test_non_quake_message_ignored(self):
+        self.assertIsNone(parse_p2p_message({"code": 552}))
+        self.assertIsNone(parse_p2p_message({"code": 551, "earthquake": {}}))
+
+
+class TestWolfxEew(unittest.TestCase):
+    def test_parse(self):
+        eew = parse_wolfx_eew(WOLFX_EEW_JSON)
+        self.assertEqual(eew.hypocenter, "茨城県沖")
+        self.assertEqual(eew.max_intensity, "5-")
+        self.assertEqual(eew.serial, 3)
+        self.assertTrue(eew.is_warn)
+        self.assertTrue(eew.is_active)
+        self.assertEqual(eew.warn_areas[0].shindo_label, "4〜5弱")
+
+    def test_heartbeat_and_final(self):
+        self.assertIsNone(parse_wolfx_eew({"type": "heartbeat"}))
+        final = parse_wolfx_eew({**WOLFX_EEW_JSON, "isFinal": True})
+        self.assertFalse(final.is_active)
+
+    def test_render_eew_size(self):
+        for img in (render_eew(sample_eew()),
+                    render_eew(parse_wolfx_eew(WOLFX_EEW_JSON))):
+            self.assertEqual(img.size, (WIDTH, HEIGHT))
+
+
+class TestWebSocketFrame(unittest.TestCase):
+    def test_encode_frame_masked(self):
+        frame = encode_frame(1, b"ping", mask_key=b"\x01\x02\x03\x04")
+        self.assertEqual(frame[0], 0x81)
+        self.assertEqual(frame[1], 0x80 | 4)
+        payload = bytes(b ^ b"\x01\x02\x03\x04"[i % 4]
+                        for i, b in enumerate(frame[6:]))
+        self.assertEqual(payload, b"ping")
 
 
 class TestProtocol(unittest.TestCase):
