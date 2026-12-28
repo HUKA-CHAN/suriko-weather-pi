@@ -12,6 +12,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 from .jma import Forecast, JST
+from .quake import Earthquake, PREF_NAMES, intensity_label, intensity_rank
 
 WIDTH, HEIGHT = 240, 296
 BG = (13, 27, 48)
@@ -186,7 +187,108 @@ def render_message(title: str, body: str) -> Image.Image:
     return img
 
 
-def render_pages(fc: Forecast, now: datetime | None = None) -> list[Image.Image]:
+def _intensity_color(value: str):
+    rank = intensity_rank(value)
+    if rank >= 5:      # 5弱以上
+        return (255, 92, 72)
+    if rank == 4:
+        return (255, 150, 64)
+    if rank == 3:
+        return ACCENT
+    return (120, 220, 160)
+
+
+def render_quake(quake: Earthquake | None,
+                 recent: list[Earthquake] | None = None,
+                 local_pref_code: str = "12",
+                 alert: bool = False,
+                 now: datetime | None = None) -> Image.Image:
+    """最新地震のページ。alert=True は割り込み表示（赤い見出し）。"""
+    now = now or datetime.now(JST)
+    img = Image.new("RGB", (WIDTH, HEIGHT), BG)
+    d = ImageDraw.Draw(img)
+    title = "新しい地震" if alert else "地震情報"
+    d.rectangle([0, 0, WIDTH, 44], fill=(150, 40, 32) if alert else (20, 44, 76))
+    _center(d, 6, title, _font(20))
+    if quake is None:
+        _center(d, 110, "地震情報を", _font(18))
+        _center(d, 140, "取得できません", _font(18))
+        _center(d, 270, "出典:気象庁", _font(12), MUTED)
+        return img
+
+    if quake.origin_time:
+        _center(d, 50, f"{quake.origin_time:%m月%d日 %H:%M}ごろ発生",
+                _font(17), MUTED)
+    hypo = quake.hypocenter or "震源調査中"
+    hypo_size = next((s for s in (23, 21, 19, 17, 15)
+                      if _text_w(d, hypo, _font(s)) <= WIDTH - 36), 15)
+    _center(d, 78, hypo, _font(hypo_size))
+
+    # 左: 最大震度バッジ / 右: M・深さ・地元震度
+    color = _intensity_color(quake.max_intensity)
+    cx, cy, r = 58, 152, 40
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color, width=4)
+    _center_at(d, cx, cy - 30, "最大震度", _font(13), MUTED)
+    label = intensity_label(quake.max_intensity)
+    _center_at(d, cx, cy - 12, label,
+               _font(34 if len(label) == 1 else 27), color)
+    rx = 112
+    if quake.magnitude:
+        d.text((rx, 118), f"M{quake.magnitude}", font=_font(26), fill=FG)
+    if quake.depth_label:
+        d.text((rx, 152), f"深さ {quake.depth_label}",
+               font=_font(16), fill=MUTED)
+    local_name = PREF_NAMES.get(local_pref_code, "")
+    local = quake.local_intensity(local_pref_code)
+    local_text = (f"{local_name} 震度{intensity_label(local)}" if local
+                  else f"{local_name} 観測なし")
+    d.text((rx, 178), local_text, font=_font(16),
+           fill=ACCENT if local else MUTED)
+
+    # 各地の最大震度（都道府県単位の簡易分布、強い順に最大8件）
+    if quake.prefs:
+        d.text((18, 206), "各地の最大震度", font=_font(13), fill=MUTED)
+        chips = quake.prefs[:8]
+        for i, p in enumerate(chips):
+            x = 16 + (i % 4) * 57
+            yy = 226 + (i // 4) * 20
+            short = p.name.rstrip("県府都") or p.name
+            d.text((x, yy), f"{short} {intensity_label(p.max_intensity)}",
+                   font=_font(12), fill=_intensity_color(p.max_intensity))
+    elif recent and len(recent) > 1:
+        d.text((18, 206), "直近の地震", font=_font(13), fill=MUTED)
+        yy = 226
+        for q in recent[1:3]:
+            when = f"{q.origin_time:%m/%d %H:%M}" if q.origin_time else ""
+            d.text((18, yy),
+                   f"{when} {q.hypocenter} 震度{intensity_label(q.max_intensity)}",
+                   font=_font(13), fill=FG)
+            yy += 20
+
+    footer = "出典:気象庁"
+    if quake.report_time:
+        footer += f" {quake.report_time:%m/%d %H:%M}発表"
+    _center(d, 270, footer, _font(12), MUTED)
+    return img
+
+
+def _center_at(draw, cx: float, y: float, text: str, font, fill=FG):
+    draw.text((cx - _text_w(draw, text, font) / 2, y), text,
+              font=font, fill=fill)
+
+
+def render_pages(fc: Forecast, now: datetime | None = None,
+                 quakes: list[Earthquake] | None = None,
+                 local_pref_code: str = "12") -> list[Image.Image]:
+    """天気3ページ（+ quakes を渡すと地震ページ）。"""
     if fc.is_stale(now):
-        return [render_message("お天気モニター", "新しい予報を取得できません")]
-    return [render_today(fc, now), render_tomorrow(fc), render_weekly(fc)]
+        pages = [render_message("お天気モニター", "新しい予報を取得できません")]
+    else:
+        pages = [render_today(fc, now), render_tomorrow(fc),
+                 render_weekly(fc)]
+    if quakes is not None:
+        pages.append(render_quake(quakes[0] if quakes else None,
+                                  recent=quakes,
+                                  local_pref_code=local_pref_code,
+                                  now=now))
+    return pages

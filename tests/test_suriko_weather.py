@@ -8,7 +8,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from suriko_weather import protocol as P
 from suriko_weather.encoder import encode_image, split_annexb
 from suriko_weather.jma import parse_forecast, sample_forecast
-from suriko_weather.render import HEIGHT, WIDTH, render_pages
+from suriko_weather.quake import (intensity_label, intensity_rank,
+                                  parse_quake_list, sample_quakes,
+                                  should_alert)
+from suriko_weather.render import HEIGHT, WIDTH, render_pages, render_quake
 from suriko_weather.transport import FileTransport
 
 SAMPLE_JSON = [
@@ -58,6 +61,64 @@ class TestRender(unittest.TestCase):
         self.assertEqual(len(pages), 3)
         for page in pages:
             self.assertEqual(page.size, (WIDTH, HEIGHT))
+
+
+QUAKE_JSON = [
+    # 同一eid: 震源・震度情報 / 震源に関する情報 / 震度速報
+    {"eid": "20261228000330", "rdt": "2026-12-28T00:06:00+09:00",
+     "ttl": "震源・震度情報", "at": "2026-12-28T00:03:00+09:00",
+     "anm": "茨城県沖", "cod": "+36.4+140.7-50000/", "mag": "3.8",
+     "maxi": "3",
+     "int": [{"code": "08", "maxi": "3", "city": []},
+             {"code": "12", "maxi": "1", "city": []}]},
+    {"eid": "20261228000330", "rdt": "2026-12-28T00:05:00+09:00",
+     "ttl": "震度速報", "at": "2026-12-28T00:03:00+09:00",
+     "anm": "", "cod": "", "mag": "", "maxi": "3",
+     "int": [{"code": "08", "maxi": "3", "city": []}]},
+    {"eid": "20261227221501", "rdt": "2026-12-27T22:18:00+09:00",
+     "ttl": "震源・震度情報", "at": "2026-12-27T22:15:00+09:00",
+     "anm": "熊本県天草・芦北地方", "cod": "+32.4+130.5+0/", "mag": "2.8",
+     "maxi": "3", "int": [{"code": "43", "maxi": "3", "city": []}]},
+]
+
+
+class TestQuake(unittest.TestCase):
+    def test_parse_merges_same_event(self):
+        quakes = parse_quake_list(QUAKE_JSON)
+        self.assertEqual(len(quakes), 2)
+        latest = quakes[0]
+        self.assertEqual(latest.hypocenter, "茨城県沖")
+        self.assertEqual(latest.magnitude, "3.8")
+        self.assertEqual(latest.max_intensity, "3")
+        self.assertEqual(latest.depth_km, 50)
+        self.assertEqual(latest.local_intensity("12"), "1")
+        self.assertEqual(latest.prefs[0].name, "茨城県")
+        self.assertEqual(quakes[1].depth_label, "ごく浅い")
+
+    def test_intensity_rank_and_label(self):
+        self.assertLess(intensity_rank("4"), intensity_rank("5-"))
+        self.assertLess(intensity_rank("5-"), intensity_rank("5+"))
+        self.assertEqual(intensity_label("5-"), "5弱")
+        self.assertEqual(intensity_label(""), "―")
+
+    def test_should_alert(self):
+        from datetime import timedelta
+        quake = sample_quakes()[0]
+        now = quake.origin_time + timedelta(minutes=5)
+        self.assertTrue(should_alert({}, quake, 3, now=now))
+        self.assertFalse(should_alert({quake.event_id: 3}, quake, 3, now=now))
+        self.assertFalse(should_alert({}, quake, 4, now=now))
+        old = quake.origin_time + timedelta(hours=2)
+        self.assertFalse(should_alert({}, quake, 3, now=old))
+
+    def test_render_quake_size(self):
+        quakes = sample_quakes()
+        for img in (render_quake(quakes[0], recent=quakes),
+                    render_quake(quakes[0], alert=True),
+                    render_quake(None)):
+            self.assertEqual(img.size, (WIDTH, HEIGHT))
+        pages = render_pages(sample_forecast(), quakes=quakes)
+        self.assertEqual(len(pages), 4)
 
 
 class TestProtocol(unittest.TestCase):

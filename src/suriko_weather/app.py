@@ -7,6 +7,10 @@
   python -m suriko_weather --once --transport file --out-dir out
   # 実機へ常時表示（Pi 上）
   python -m suriko_weather --transport usb
+
+常時表示では天気3ページ＋地震ページを切り替え、地震情報は
+既定60秒ごとに確認する。新しい地震（既定: 最大震度3以上）が
+あれば地震ページを割り込み表示する。緊急地震速報ではない。
 """
 from __future__ import annotations
 
@@ -17,19 +21,21 @@ from pathlib import Path
 
 from .encoder import encode_image
 from .jma import fetch_forecast, sample_forecast
-from .render import render_pages
+from .quake import (fetch_quakes, intensity_rank, sample_quakes,
+                    should_alert)
+from .render import render_pages, render_quake
 from .transport import FileTransport, UsbTransport, probe_usb
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="suriko-weather",
-        description="3COINSスマホ用サブモニターをお天気モニターにする")
+        description="3COINSスマホ用サブモニターをお天気・地震モニターにする")
     p.add_argument("--transport", choices=["usb", "file"], default="file",
                    help="送信先（既定 file。実機へ送るときは usb）")
     p.add_argument("--out-dir", default="out", help="PNG/H.264/ダンプの出力先")
     p.add_argument("--sample", action="store_true",
-                   help="気象庁へ行かずサンプル予報で描く")
+                   help="気象庁へ行かずサンプル予報・地震で描く")
     p.add_argument("--once", action="store_true",
                    help="各ページを1回ずつ送って終了する")
     p.add_argument("--probe-usb", action="store_true",
@@ -42,15 +48,44 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--refresh-minutes", type=float, default=30,
                    help="予報の再取得間隔（分）")
     p.add_argument("--fps", type=int, default=1, help="フレーム送信間隔の逆数")
+    p.add_argument("--no-quake", action="store_true",
+                   help="地震ページを表示しない")
+    p.add_argument("--quake-seconds", type=float, default=60,
+                   help="地震情報の確認間隔（秒）")
+    p.add_argument("--quake-alert-min-intensity", default="3",
+                   help="割り込み表示する最大震度の下限（例 3, 4, 5-）")
+    p.add_argument("--quake-alert-seconds", type=float, default=60,
+                   help="新しい地震の割り込み表示時間（秒）")
+    p.add_argument("--quake-local-pref-code", default="12",
+                   help="地元として表示する都道府県コード（千葉=12）")
     return p
 
 
-def _load_pages(args):
+def _load_weather_pages(args):
     if args.sample:
         fc = sample_forecast()
     else:
-        fc = fetch_forecast(args.office_code, args.area_code, args.temp_point_code)
+        fc = fetch_forecast(args.office_code, args.area_code,
+                            args.temp_point_code)
     return fc, render_pages(fc)
+
+
+def _load_quakes(args):
+    """地震一覧。取得失敗時は空リスト（表示は「取得できません」）。"""
+    if args.sample:
+        return sample_quakes()
+    try:
+        return fetch_quakes()
+    except Exception as e:
+        print(f"地震情報の取得に失敗: {e}", file=sys.stderr)
+        return []
+
+
+def _quake_frame(args, quakes, alert=False):
+    page = render_quake(quakes[0] if quakes else None, recent=quakes,
+                        local_pref_code=args.quake_local_pref_code,
+                        alert=alert)
+    return encode_image(page)
 
 
 def run(args) -> int:
@@ -58,9 +93,18 @@ def run(args) -> int:
         print(probe_usb())
         return 0
     out = Path(args.out_dir)
-    fc, pages = _load_pages(args)
+    fc, pages = _load_weather_pages(args)
+    quakes = [] if args.no_quake else _load_quakes(args)
+    if not args.no_quake:
+        pages = pages + [render_quake(
+            quakes[0] if quakes else None, recent=quakes,
+            local_pref_code=args.quake_local_pref_code)]
     print(f"予報: {fc.office_name} {fc.report_time:%Y-%m-%d %H:%M}発表 "
           f"千葉県{fc.area_name} / ページ{len(pages)}枚")
+    if quakes:
+        q = quakes[0]
+        print(f"地震: {q.origin_time:%Y-%m-%d %H:%M} {q.hypocenter} "
+              f"M{q.magnitude} 最大震度{q.max_intensity}")
     frames = []
     for i, page in enumerate(pages):
         out.mkdir(parents=True, exist_ok=True)
@@ -81,17 +125,40 @@ def run(args) -> int:
                 transport.send_frame(frame, i * 1_000_000_000)
             print(f"送信完了（{args.transport}）")
             return 0
-        return _loop(args, transport, frames)
+        return _loop(args, transport, frames, quakes)
     finally:
         transport.close()
 
 
-def _loop(args, transport, frames) -> int:
-    """1fps で現在のページを送り続け、ページ切替と予報更新を行う。"""
+def _loop(args, transport, frames, quakes) -> int:
+    """1fps で現在のページを送り続け、切替・予報更新・地震確認を行う。
+
+    frames の末尾が地震ページ（--no-quake 時は天気のみ）。
+    新しい地震が閾値以上なら、地震ページ（割り込み版）を
+    --quake-alert-seconds の間だけ表示し続けてから通常切替へ戻る。
+    """
     start = time.monotonic()
     last_refresh = start
+    last_quake_check = start
     page_index = 0
     next_page_at = start + args.page_seconds
+    alert_until = 0.0
+    alert_frame = None
+    min_rank = intensity_rank(args.quake_alert_min_intensity)
+    # 起動時点の地震は既知として扱う（古い地震で割り込まない）。
+    # ただし発生直後（10分以内）なら一度だけ割り込む。
+    seen: dict[str, int] = {}
+    if quakes and not args.no_quake:
+        for q in quakes:
+            seen[q.event_id] = intensity_rank(q.max_intensity)
+        latest = quakes[0]
+        seen[latest.event_id] = 0
+        if should_alert(seen, latest, min_rank, max_age_minutes=10):
+            alert_frame = _quake_frame(args, quakes, alert=True)
+            alert_until = start + args.quake_alert_seconds
+            print(f"新しい地震: {latest.hypocenter} "
+                  f"最大震度{latest.max_intensity}")
+        seen[latest.event_id] = intensity_rank(latest.max_intensity)
     print("常時表示中（Ctrl-C で終了）")
     try:
         while True:
@@ -99,17 +166,43 @@ def _loop(args, transport, frames) -> int:
             if now - last_refresh >= args.refresh_minutes * 60:
                 last_refresh = now
                 try:
-                    _, pages = _load_pages(args)
-                    frames = [encode_image(p) for p in pages]
+                    _, pages = _load_weather_pages(args)
+                    weather = [encode_image(p) for p in pages]
+                    frames = weather + ([] if args.no_quake else [frames[-1]])
                     page_index = 0
                     print("予報を更新しました")
                 except Exception as e:  # 取得失敗時は前の予報を表示し続ける
                     print(f"予報更新に失敗（表示継続）: {e}", file=sys.stderr)
-            if now >= next_page_at:
-                page_index = (page_index + 1) % len(frames)
-                next_page_at = now + args.page_seconds
+            if (not args.no_quake
+                    and now - last_quake_check >= args.quake_seconds):
+                last_quake_check = now
+                fresh = _load_quakes(args)
+                if fresh:
+                    changed = (not quakes
+                               or fresh[0].event_id != quakes[0].event_id
+                               or fresh[0].report_time != quakes[0].report_time)
+                    quakes = fresh
+                    if changed:
+                        frames[-1] = _quake_frame(args, quakes)
+                    latest = quakes[0]
+                    if should_alert(seen, latest, min_rank):
+                        alert_frame = _quake_frame(args, quakes, alert=True)
+                        alert_until = now + args.quake_alert_seconds
+                        print(f"新しい地震: {latest.hypocenter} "
+                              f"最大震度{latest.max_intensity}")
+                    for q in quakes:
+                        rank = intensity_rank(q.max_intensity)
+                        if rank > seen.get(q.event_id, 0):
+                            seen[q.event_id] = rank
+            if now < alert_until and alert_frame is not None:
+                frame = alert_frame
+            else:
+                if now >= next_page_at:
+                    page_index = (page_index + 1) % len(frames)
+                    next_page_at = now + args.page_seconds
+                frame = frames[page_index]
             pts_ns = int((now - start) * 1_000_000_000)
-            transport.send_frame(frames[page_index], pts_ns)
+            transport.send_frame(frame, pts_ns)
             time.sleep(1.0 / max(args.fps, 1))
     except KeyboardInterrupt:
         print("終了します")
