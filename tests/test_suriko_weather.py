@@ -96,9 +96,9 @@ class TestJma(unittest.TestCase):
 
 class TestRender(unittest.TestCase):
     def test_pages_size(self):
-        # 今日（降水確率・気温）→明日（降水確率）→週間
+        # 今日（降水確率・気温）→明日（降水確率・気温）→週間
         pages = render_pages(sample_forecast())
-        self.assertEqual(len(pages), 4)
+        self.assertEqual(len(pages), 5)
         for page in pages:
             self.assertEqual(page.size, (WIDTH, HEIGHT))
 
@@ -118,7 +118,7 @@ class TestRender(unittest.TestCase):
         fc.hourly_temps = [(t, v) for t, v in fc.hourly_temps
                            if t.date() != tomorrow]
         pages = render_pages(fc, now=now)
-        self.assertEqual(len(pages), 4)
+        self.assertEqual(len(pages), 5)
         for page in pages:
             self.assertEqual(page.size, (WIDTH, HEIGHT))
 
@@ -178,8 +178,8 @@ class TestQuake(unittest.TestCase):
                     render_quake(None)):
             self.assertEqual(img.size, (WIDTH, HEIGHT))
         pages = render_pages(sample_forecast(), quakes=quakes)
-        # 天気4（今日→明日→週間）＋地震情報＋震度分布地図
-        self.assertEqual(len(pages), 6)
+        # 天気5（今日→明日→週間）＋地震情報＋震度分布地図
+        self.assertEqual(len(pages), 7)
 
     def test_render_quake_map(self):
         quakes = sample_quakes()

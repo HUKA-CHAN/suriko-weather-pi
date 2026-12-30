@@ -1115,9 +1115,9 @@ def _center_at(draw, cx: float, y: float, text: str, font, fill=FG):
 def render_pages(fc: Forecast, now: datetime | None = None,
                  quakes: list[Earthquake] | None = None,
                  local_pref_code: str = "12") -> list[Image.Image]:
-    """天気4ページ（+ quakes を渡すと地震情報＋震度分布地図）。
+    """天気5ページ（+ quakes を渡すと地震情報＋震度分布地図）。
 
-    今日の降水確率・気温、明日の降水確率、週間、地震情報、
+    今日の降水確率・気温、明日の降水確率・気温、週間、地震情報、
     震度分布地図の順。
     """
     now = now or datetime.now(JST)
@@ -1130,6 +1130,7 @@ def render_pages(fc: Forecast, now: datetime | None = None,
         pages = [render_forecast_page(fc, "pop", now, today),
                  render_forecast_page(fc, "temp", now, today),
                  render_forecast_page(fc, "pop", now, tomorrow),
+                 render_forecast_page(fc, "temp", now, tomorrow),
                  render_weekly(fc)]
     if quakes is not None:
         latest = quakes[0] if quakes else None
