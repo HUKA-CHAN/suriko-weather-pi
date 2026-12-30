@@ -8,13 +8,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from suriko_weather import protocol as P
 from suriko_weather.eew import parse_wolfx_eew, sample_eew
 from suriko_weather.encoder import encode_image, split_annexb
-from suriko_weather.jma import parse_forecast, sample_forecast
+from suriko_weather.jma import (parse_amedas, parse_forecast, parse_hourly,
+                               sample_forecast)
 from suriko_weather.quake import (intensity_label, intensity_rank,
                                   parse_p2p_history, parse_p2p_message,
                                   parse_quake_list, sample_quakes,
                                   scale_to_intensity, should_alert)
 from suriko_weather.render import (HEIGHT, WIDTH, render_eew, render_pages,
-                                   render_quake)
+                                   render_quake, weather_label)
 from suriko_weather.transport import FileTransport
 from suriko_weather.wsclient import encode_frame
 
@@ -57,6 +58,32 @@ class TestJma(unittest.TestCase):
         self.assertEqual(fc.pops[0][1], "0")
         self.assertEqual(fc.temp_point_name, "千葉")
         self.assertEqual(fc.weekly[0].temp_max, "11")
+
+    def test_parse_hourly_and_amedas(self):
+        fc = parse_forecast(SAMPLE_JSON)
+        parse_hourly({
+            "areaTimeSeries": {
+                "timeDefines": [{"dateTime": "2026-12-27T00:00:00+09:00"},
+                                {"dateTime": "2026-12-27T03:00:00+09:00"}],
+                "weather": ["くもり", "晴れ"]},
+            "pointTimeSeries": {
+                "timeDefines": [{"dateTime": "2026-12-27T00:00:00+09:00"},
+                                {"dateTime": "2026-12-27T03:00:00+09:00"}],
+                "temperature": [3, 2]},
+        }, fc)
+        self.assertEqual([w for _, w in fc.hourly_weather], ["くもり", "晴れ"])
+        self.assertEqual([v for _, v in fc.hourly_temps], [3.0, 2.0])
+        observed = parse_amedas({
+            "20261226175000": {"temp": [5.7, 0]},
+            "20261226174000": {"temp": [5.9, 0]},
+        })
+        self.assertEqual(observed[1], 5.7)
+        self.assertEqual(observed[0].strftime("%H:%M"), "17:50")
+
+    def test_weather_label(self):
+        self.assertEqual(weather_label("100"), "晴")
+        self.assertEqual(weather_label("101"), "晴時々曇")
+        self.assertEqual(weather_label("212"), "曇後一時雨")
 
 
 class TestRender(unittest.TestCase):

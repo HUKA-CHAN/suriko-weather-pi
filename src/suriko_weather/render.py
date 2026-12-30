@@ -15,7 +15,10 @@ from .jma import Forecast, JST
 from .quake import Earthquake, PREF_NAMES, intensity_label, intensity_rank
 
 WIDTH, HEIGHT = 240, 296
-BG = (13, 27, 48)
+BG = (8, 18, 38)
+PANEL = (22, 38, 66)
+RED = (255, 110, 80)
+BLUE = (100, 170, 255)
 FG = (240, 246, 255)
 MUTED = (160, 180, 205)
 ACCENT = (255, 196, 64)
@@ -78,107 +81,296 @@ def _wrap(draw, text: str, font, max_w: int) -> list[str]:
     return lines
 
 
-def draw_weather_icon(draw: ImageDraw.ImageDraw, code: str, cx: int, cy: int, r: int = 34):
-    """天気コードの百の位で大まかな絵を描く（100晴/200曇/300雨/400雪）。"""
-    kind = (code or "1")[:1]
-    if kind == "1":  # 晴れ
-        for dx, dy in [(0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1)]:
-            draw.line([cx + dx * (r - 4), cy + dy * (r - 4),
-                       cx + dx * (r + 8), cy + dy * (r + 8)], fill=ACCENT, width=4)
-        draw.ellipse([cx - r + 8, cy - r + 8, cx + r - 8, cy + r - 8], fill=ACCENT)
-        if code not in ("100", ""):  # 時々くもり等は小さな雲を添える
-            _cloud(draw, cx + 18, cy + 20, 22)
-    elif kind == "3":  # 雨
-        _cloud(draw, cx, cy - 8, r)
-        for dx in (-20, 0, 20):
-            draw.line([cx + dx, cy + 16, cx + dx - 6, cy + 34], fill=RAIN, width=4)
-    elif kind == "4":  # 雪
-        _cloud(draw, cx, cy - 8, r)
-        for dx in (-20, 0, 20):
-            draw.text((cx + dx - 6, cy + 14), "*", font=_font(24), fill=FG)
-    else:  # くもり
+def _fit_font(draw, text: str, sizes, max_w: int):
+    return next((_font(s) for s in sizes
+                 if _text_w(draw, text, _font(s)) <= max_w), _font(sizes[-1]))
+
+
+def _right(draw, x_right: float, y: float, text: str, font, fill=FG):
+    draw.text((x_right - _text_w(draw, text, font), y), text,
+              font=font, fill=fill)
+
+
+# 気象庁の天気コード→短い表示（週間天気用）
+WEATHER_LABELS = {
+    "100": "晴", "101": "晴時々曇", "102": "晴一時雨", "103": "晴時々雨",
+    "104": "晴一時雪", "105": "晴時々雪", "106": "晴一時雨か雪",
+    "107": "晴時々雨か雪", "108": "晴一時雨か雷雨", "110": "晴後時々曇",
+    "111": "晴後曇", "112": "晴後一時雨", "113": "晴後時々雨",
+    "114": "晴後雨", "115": "晴後一時雪", "116": "晴後時々雪",
+    "117": "晴後雪", "118": "晴後雨か雪", "119": "晴後雨か雷雨",
+    "120": "晴朝夕一時雨", "121": "晴朝一時雨", "122": "晴夕方一時雨",
+    "123": "晴山沿い雷雨", "124": "晴山沿い雪", "125": "晴午後雷雨",
+    "126": "晴昼頃から雨", "127": "晴夕方から雨", "128": "晴夜は雨",
+    "130": "晴朝霧後晴", "131": "晴明け方霧", "132": "晴朝夕曇",
+    "140": "晴時々雨・雷", "160": "晴一時雪か雨", "170": "晴時々雪か雨",
+    "181": "晴後雪か雨",
+    "200": "曇", "201": "曇時々晴", "202": "曇一時雨", "203": "曇時々雨",
+    "204": "曇一時雪", "205": "曇時々雪", "206": "曇一時雨か雪",
+    "207": "曇時々雨か雪", "208": "曇一時雨か雷雨", "209": "霧",
+    "210": "曇後時々晴", "211": "曇後晴", "212": "曇後一時雨",
+    "213": "曇後時々雨", "214": "曇後雨", "215": "曇後一時雪",
+    "216": "曇後時々雪", "217": "曇後雪", "218": "曇後雨か雪",
+    "219": "曇後雨か雷雨", "220": "曇朝夕一時雨", "221": "曇朝一時雨",
+    "222": "曇夕方一時雨", "223": "曇日中時々晴", "224": "曇昼頃から雨",
+    "225": "曇夕方から雨", "226": "曇夜は雨", "228": "曇昼頃から雪",
+    "229": "曇夕方から雪", "230": "曇夜は雪", "231": "曇霧か霧雨",
+    "240": "曇時々雨・雷", "250": "曇時々雪・雷", "260": "曇一時雪か雨",
+    "270": "曇時々雪か雨", "281": "曇後雪か雨",
+    "300": "雨", "301": "雨時々晴", "302": "雨時々止む", "303": "雨時々雪",
+    "304": "雨か雪", "306": "大雨", "308": "雨・暴風", "309": "雨一時雪",
+    "311": "雨後晴", "313": "雨後曇", "314": "雨後時々雪", "315": "雨後雪",
+    "316": "雨か雪後晴", "317": "雨か雪後曇", "320": "朝雨後晴",
+    "321": "朝雨後曇", "322": "雨朝夕一時雪", "323": "雨昼頃から晴",
+    "324": "雨夕方から晴", "325": "雨夜は晴", "326": "雨夕方から雪",
+    "327": "雨夜は雪", "328": "雨一時強く", "329": "雨一時みぞれ",
+    "340": "雪か雨", "350": "雨・雷", "361": "雪か雨後晴",
+    "371": "雪か雨後曇",
+    "400": "雪", "401": "雪時々晴", "402": "雪時々止む", "403": "雪時々雨",
+    "404": "雪か雨", "406": "風雪強い", "407": "暴風雪", "409": "雪一時雨",
+    "411": "雪後晴", "413": "雪後曇", "414": "雪後雨", "420": "朝雪後晴",
+    "421": "朝雪後曇", "422": "雪昼頃から雨", "423": "雪夕方から雨",
+    "425": "雪一時強く", "426": "雪後みぞれ", "427": "雪一時みぞれ",
+    "450": "雪・雷",
+}
+
+
+def weather_label(code: str) -> str:
+    return WEATHER_LABELS.get(code, {"1": "晴", "2": "曇", "3": "雨",
+                                     "4": "雪"}.get((code or "")[:1], ""))
+
+
+def _sun(draw, cx, cy, r):
+    import math
+    for i in range(8):
+        a = math.pi / 4 * i
+        draw.line([cx + math.cos(a) * (r + 2), cy + math.sin(a) * (r + 2),
+                   cx + math.cos(a) * (r + max(4, r // 3)),
+                   cy + math.sin(a) * (r + max(4, r // 3))],
+                  fill=ACCENT, width=max(2, r // 6))
+    draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=ACCENT)
+
+
+def _moon(draw, cx, cy, r, bg=BG):
+    draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(250, 214, 110))
+    draw.ellipse([cx - r // 3, cy - r - 2, cx + r + 4, cy + r + 2], fill=bg)
+
+
+def _umbrella(draw, cx, cy, r):
+    draw.pieslice([cx - r, cy - r, cx + r, cy + r], 180, 360, fill=RAIN)
+    draw.line([cx, cy - r - 2, cx, cy + r], fill=RAIN, width=3)
+    draw.arc([cx - r // 2, cy + r // 2, cx, cy + r + r // 2], 0, 180,
+             fill=RAIN, width=3)
+
+
+def _icon(draw, kind: str, cx, cy, r, night: bool = False, panel_bg=None):
+    """kind: sun / cloud / rain / snow / sun_cloud / cloud_rain"""
+    if kind == "sun":
+        if night:
+            _moon(draw, cx, cy, r, panel_bg or BG)
+        else:
+            _sun(draw, cx, cy, r)
+    elif kind == "sun_cloud":
+        _sun(draw, cx - r // 4, cy - r // 4, r * 3 // 5)
+        _cloud(draw, cx + r // 3, cy + r // 2, r * 3 // 5)
+    elif kind == "rain":
+        _cloud(draw, cx - r // 4, cy - r // 4, r * 3 // 4)
+        _umbrella(draw, cx + r // 2, cy + r // 3, r * 2 // 3)
+    elif kind == "cloud_rain":
+        _cloud(draw, cx, cy - r // 4, r)
+        for dx in (-r // 2, 0, r // 2):
+            draw.line([cx + dx, cy + r // 2, cx + dx - 3, cy + r],
+                      fill=RAIN, width=max(2, r // 6))
+    elif kind == "snow":
+        _cloud(draw, cx, cy - r // 4, r)
+        for dx in (-r // 2, 0, r // 2):
+            draw.text((cx + dx - 4, cy + r // 3), "*", font=_font(16),
+                      fill=FG)
+    else:
         _cloud(draw, cx, cy, r)
-        if code.startswith("20") and code not in ("200", ""):
-            draw.line([cx - 6, cy + 24, cx - 12, cy + 40], fill=RAIN, width=4)
+
+
+def draw_weather_icon(draw: ImageDraw.ImageDraw, code: str, cx: int, cy: int,
+                      r: int = 34, weather_text: str = ""):
+    """天気コードから絵を描く（100晴/200曇/300雨/400雪）。"""
+    kind = (code or "1")[:1]
+    if kind == "1":
+        _icon(draw, "sun_cloud" if "くもり" in weather_text or code != "100"
+              else "sun", cx, cy, r)
+    elif kind == "3":
+        _icon(draw, "rain", cx, cy, r)
+    elif kind == "4":
+        _icon(draw, "snow", cx, cy, r)
+    elif "雨" in weather_text or "雪" in weather_text:
+        _icon(draw, "cloud_rain", cx, cy, r)
+    else:
+        _icon(draw, "cloud", cx, cy, r)
 
 
 def _cloud(draw, cx, cy, r):
     fill = (205, 218, 235)
-    draw.ellipse([cx - r, cy - r // 2, cx + r // 3, cy + r // 2], fill=fill)
-    draw.ellipse([cx - r // 3, cy - r * 2 // 3, cx + r, cy + r // 2], fill=fill)
-    draw.rectangle([cx - r + 6, cy, cx + r - 6, cy + r // 2], fill=fill)
+    draw.ellipse([cx - r, cy - r * 0.2, cx - r * 0.05, cy + r * 0.6],
+                 fill=fill)
+    draw.ellipse([cx - r * 0.55, cy - r * 0.7, cx + r * 0.45, cy + r * 0.6],
+                 fill=fill)
+    draw.ellipse([cx + r * 0.05, cy - r * 0.3, cx + r, cy + r * 0.6],
+                 fill=fill)
+    draw.rectangle([cx - r + 3, cy + r * 0.15, cx + r - 3, cy + r * 0.6],
+                   fill=fill)
 
 
-def _header(draw, title: str, fc: Forecast):
-    draw.rectangle([0, 0, WIDTH, 44], fill=(20, 44, 76))
-    _center(draw, 6, title, _font(20))
-    _center(draw, 270, f"出典:気象庁 {fc.report_time:%m/%d %H:%M}発表",
-            _font(12), MUTED)
+def _word_kind(word: str) -> str:
+    if "雪" in word:
+        return "snow"
+    if "雨" in word or "雷" in word:
+        return "rain"
+    if "晴" in word:
+        return "sun"
+    return "cloud"
 
 
-def render_today(fc: Forecast, now: datetime | None = None) -> Image.Image:
+def _target_day(fc: Forecast, now: datetime):
+    """表示対象の日。夕方発表なら明日、朝・昼発表なら今日。"""
+    from datetime import timedelta
+    target = fc.report_time.date()
+    if fc.report_time.hour >= 15:
+        target += timedelta(days=1)
+    for day in fc.days:
+        if day.date.date() == target:
+            return day, target
+    for day in fc.days:
+        if day.date.date() >= now.date():
+            return day, day.date.date()
+    return (fc.days[0], fc.days[0].date.date()) if fc.days else (None, target)
+
+
+def _day_temps(fc: Forecast, target) -> tuple[str, str]:
+    """対象日の最高・最低気温（地点予報、無ければ時系列予報の極値）。"""
+    hi = lo = ""
+    for t, v in fc.temps:
+        if t.date() == target and v:
+            if t.hour == 9:
+                hi = v
+            elif t.hour == 0:
+                lo = v
+    if not hi or not lo:
+        curve = [v for t, v in fc.hourly_temps if t.date() == target]
+        if curve:
+            hi = hi or str(round(max(curve)))
+            lo = lo or str(round(min(curve)))
+    return hi, lo
+
+
+def _footer(draw, fc: Forecast, temp_point: str, observed: bool = True):
+    if observed and fc.observed_temp is not None and fc.observed_time:
+        point = fc.observed_point_name or temp_point
+        _center(draw, 248,
+                f"{point}の気温 {fc.observed_temp:.1f}℃"
+                f"（{fc.observed_time:%H:%M}観測）", _font(14))
+    _center(draw, 270,
+            f"気温は{temp_point} 気象庁 {fc.report_time:%d日%H時}発表",
+            _font(11), MUTED)
+
+
+def render_forecast_page(fc: Forecast, mode: str = "pop",
+                         now: datetime | None = None) -> Image.Image:
+    """天気ページ。mode='pop' は降水確率、'temp' は気温グラフ。"""
     now = now or datetime.now(JST)
     img = Image.new("RGB", (WIDTH, HEIGHT), BG)
     d = ImageDraw.Draw(img)
-    _header(d, f"千葉県{fc.area_name}", fc)
-    day = fc.days[0] if fc.days else None
-    _center(d, 50, f"{now:%m月%d日}({'月火水木金土日'[now.weekday()]})",
-            _font(18), MUTED)
+    day, target = _target_day(fc, now)
+    _center(d, 8, f"千葉県{fc.area_name}", _font(13), MUTED)
+    diff = (target - now.date()).days
+    label = {0: "今日", 1: "明日", 2: "明後日"}.get(diff, "")
+    title = f"{label} {target:%d日}({'月火水木金土日'[target.weekday()]})"
+    _center(d, 26, title.strip(), _font(20))
     if day:
-        draw_weather_icon(d, day.weather_code, WIDTH // 2, 128, 36)
-        y = 176
-        for line in _wrap(d, day.weather, _font(21), WIDTH - 36)[:2]:
-            y = _center(d, y, line, _font(21))
-    # 気温（地点名つき）と降水確率
-    temps = [t for _, t in fc.temps if t]
-    if temps:
-        hi = max(int(t) for t in temps[:2]) if len(temps) >= 2 else int(temps[0])
-        lo = temps[2] if len(temps) > 2 else ""
-        label = f"{fc.temp_point_name} 最高{hi}度" + (f" 最低{lo}度" if lo else "")
-        _center(d, 228, label, _font(17), ACCENT)
-    pops = " ".join(f"{t:%H}時{p}%" for t, p in fc.pops[:3] if p != "")
-    if pops:
-        _center(d, 250, f"降水 {pops}", _font(13), RAIN)
+        draw_weather_icon(d, day.weather_code, 62, 96, 30, day.weather)
+        hi, lo = _day_temps(fc, target)
+        if hi:
+            _right(d, 212, 58, f"{hi}°", _font(42), RED)
+        if lo:
+            _right(d, 212, 104, f"{lo}°", _font(34), BLUE)
+        text = day.weather.replace("　", " ").strip()
+        _center(d, 138, text, _fit_font(d, text, (19, 17, 15, 13), WIDTH - 28))
+    # 3時間ごとのパネル
+    d.rounded_rectangle([10, 166, 230, 242], radius=12, fill=PANEL)
+    hours = list(range(0, 24, 3))
+    xs = [26 + i * 27 for i in range(8)]
+    hourly = {t.hour: w for t, w in fc.hourly_weather if t.date() == target}
+    for x, h in zip(xs, hours):
+        _center_at(d, x, 170, str(h), _font(11), MUTED)
+        word = hourly.get(h, "")
+        if word:
+            kind = _word_kind(word)
+            if kind == "rain":
+                kind = "cloud_rain"
+            _icon(d, kind, x, 198, 8, night=(h < 6 or h >= 18),
+                  panel_bg=PANEL)
+    if mode == "pop":
+        pops = {t.hour: p for t, p in fc.pops if t.date() == target}
+        for i, h in enumerate((0, 6, 12, 18)):
+            x0 = 16 + i * 54
+            d.rounded_rectangle([x0, 214, x0 + 48, 238], radius=6,
+                                fill=(16, 30, 54))
+            value = pops.get(h, "")
+            _center_at(d, x0 + 24, 217, f"{value}%" if value else "--",
+                       _font(15))
+    else:
+        curve = {t.hour: v for t, v in fc.hourly_temps
+                 if t.date() == target}
+        points = [(x, curve[h]) for x, h in zip(xs, hours) if h in curve]
+        if len(points) >= 2:
+            values = [v for _, v in points]
+            lo_v, hi_v = min(values), max(values)
+            span = max(hi_v - lo_v, 1.0)
+            coords = [(x, 236 - (v - lo_v) / span * 14) for x, v in points]
+            d.line(coords, fill=(255, 150, 64), width=2)
+            for (x, v), (_, y) in zip(points, coords):
+                d.ellipse([x - 2, y - 2, x + 2, y + 2],
+                          fill=(255, 150, 64))
+                _center_at(d, x, y - 16, f"{v:.0f}°", _font(11), MUTED)
+    _footer(d, fc, fc.temp_point_name)
     return img
 
 
-def render_tomorrow(fc: Forecast) -> Image.Image:
-    img = Image.new("RGB", (WIDTH, HEIGHT), BG)
-    d = ImageDraw.Draw(img)
-    _header(d, f"千葉県{fc.area_name}・明日", fc)
-    day = fc.days[1] if len(fc.days) > 1 else None
-    if day:
-        _center(d, 52, f"{day.date:%m月%d日}({'月火水木金土日'[day.date.weekday()]})",
-                _font(18), MUTED)
-        draw_weather_icon(d, day.weather_code, WIDTH // 2, 130, 36)
-        y = 180
-        for line in _wrap(d, day.weather, _font(21), WIDTH - 36)[:2]:
-            y = _center(d, y, line, _font(21))
-        for line in _wrap(d, day.wind, _font(14), WIDTH - 40)[:2]:
-            y = _center(d, y + 2, line, _font(14), MUTED)
-    pops = " ".join(f"{t:%H}時{p}%" for t, p in fc.pops[3:6] if p != "")
-    if pops:
-        _center(d, 248, f"降水 {pops}", _font(13), RAIN)
-    return img
+def render_today(fc: Forecast, now: datetime | None = None) -> Image.Image:
+    return render_forecast_page(fc, "pop", now)
+
+
+def render_tomorrow(fc: Forecast, now: datetime | None = None) -> Image.Image:
+    return render_forecast_page(fc, "temp", now)
 
 
 def render_weekly(fc: Forecast) -> Image.Image:
     img = Image.new("RGB", (WIDTH, HEIGHT), BG)
     d = ImageDraw.Draw(img)
-    _header(d, f"{fc.weekly_area_name or '千葉県'} 週間天気", fc)
-    y = 52
-    for day in fc.weekly[:7]:
-        d.text((18, y), f"{day.date:%m/%d}({'月火水木金土日'[day.date.weekday()]})",
-               font=_font(16), fill=FG)
-        draw_weather_icon(d, day.weather_code, 118, y + 10, 9)
-        pop = f"{day.pop}%" if day.pop else "--"
-        d.text((148, y), pop, font=_font(15), fill=RAIN)
-        if day.temp_max or day.temp_min:
-            d.text((190, y), f"{day.temp_max or '-'}/{day.temp_min or '-'}",
-                   font=_font(15), fill=ACCENT)
-        y += 28
-    if fc.weekly_temp_point_name:
-        _center(d, 246, f"気温は{fc.weekly_temp_point_name} 最高/最低", _font(12), MUTED)
+    _center(d, 10, f"{fc.weekly_area_name or '千葉県'} 週間天気", _font(18))
+    y = 40
+    for i, day in enumerate(fc.weekly[:7]):
+        if i:
+            d.line([14, y - 3, 226, y - 3], fill=(40, 58, 86), width=1)
+        date_text = f"{day.date:%d日}({'月火水木金土日'[day.date.weekday()]})"
+        d.text((16, y + 3), date_text, font=_font(15),
+               fill=(255, 150, 64) if i == 0 else FG)
+        draw_weather_icon(d, day.weather_code, 90, y + 12, 10,
+                          weather_label(day.weather_code))
+        label = weather_label(day.weather_code)
+        d.text((106, y + 4), label,
+               font=_fit_font(d, label, (14, 13, 12, 11), 66))
+        hi, lo = day.temp_max, day.temp_min
+        if not hi or not lo:  # 初日は短期予報の気温で補う
+            fill_hi, fill_lo = _day_temps(fc, day.date.date())
+            hi, lo = hi or fill_hi, lo or fill_lo
+        if hi:
+            _right(d, 198, y - 1, f"{hi}°", _font(15), RED)
+        if lo:
+            _right(d, 198, y + 14, f"{lo}°", _font(13), BLUE)
+        _right(d, 228, y + 4, f"{day.pop}%" if day.pop else "-",
+               _font(13), MUTED)
+        y += 31
+    _footer(d, fc, fc.weekly_temp_point_name or fc.temp_point_name,
+            observed=False)
     return img
 
 
