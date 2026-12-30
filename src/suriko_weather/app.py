@@ -139,6 +139,10 @@ def run(args) -> int:
         if args.once:
             for i, frame in enumerate(frames):
                 transport.send_frame(frame, i * 1_000_000_000)
+                # PTS (1秒刻み) に合わせて実時間でも間隔を空ける。
+                # 一気に送ると実機側のキューが溢れて落ちることがある。
+                if i + 1 < len(frames):
+                    time.sleep(1.0)
             print(f"送信完了（{args.transport}）")
             return 0
         return _loop(args, transport, frames, quakes)

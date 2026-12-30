@@ -1,7 +1,7 @@
 """送信部の抽象化。
 
 - FileTransport: パケット列をファイルに書く（実機なしの確認用）
-- UsbTransport: PyUSB で実機へ送る（実機未確認）
+- UsbTransport: PyUSB で実機へ送る（2026-12-30実機確認済み）
 """
 from __future__ import annotations
 
@@ -80,7 +80,7 @@ class FileTransport(Transport):
 
 
 class UsbTransport(Transport):
-    """PyUSB 経由で実機へ送る。実機未確認のため、まず --probe-usb と
+    """PyUSB 経由で実機へ送る（2026-12-30実機確認済み）。まず --probe-usb と
     README の lsusb 手順でディスクリプタを確認すること。"""
 
     def __init__(self, fps: int = 1, timeout_ms: int = 3000):
@@ -197,11 +197,42 @@ class UsbTransport(Transport):
                         self._cond.notify_all()
 
     def send_frame(self, frame: EncodedFrame, pts_ns: int) -> None:
-        self._send(P.feed_packet(
-            self.video_ref, frame.sample, pts_ns, frame.width, frame.height,
-            keyframe=True,
-            format_description=self._fd if self._first else None, fps=self.fps))
-        self._first = False
+        # 実機はフレーム受信時に USB ごと再列挙することがある
+        # (2026-12-30 実機確認。電源容量の可能性も含め原因未特定)。
+        # その場合は再列挙を待って握手からやり直し、同じ絵を送り直す。
+        last_error: Exception | None = None
+        for attempt in range(6):
+            try:
+                self._send(P.feed_packet(
+                    self.video_ref, frame.sample, pts_ns,
+                    frame.width, frame.height, keyframe=True,
+                    format_description=self._fd if self._first else None,
+                    fps=self.fps))
+                self._first = False
+                return
+            except Exception as e:  # USBError 等
+                last_error = e
+                if attempt == 5:
+                    break
+                self.close()
+                self._wait_device()
+                self._first = True
+                try:
+                    self.open(frame)
+                except Exception as e2:
+                    last_error = e2
+                    self.close()
+                    self._wait_device()
+        raise RuntimeError(f"USB 送信に繰り返し失敗しました: {last_error}")
+
+    def _wait_device(self, timeout: float = 10.0) -> None:
+        import usb.core
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if usb.core.find(idVendor=VID, idProduct=PID) is not None:
+                time.sleep(1.0)  # 列挙直後は握手が不安定なことがある
+                return
+            time.sleep(0.2)
 
     def close(self) -> None:
         self._reading = False

@@ -56,7 +56,14 @@ def encode_image(img: Image.Image, ffmpeg: str = "ffmpeg",
            "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{img.width}x{img.height}", "-r", "1", "-i", "-",
            "-frames:v", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-           "-profile:v", "high", "-level", "4.0", "-b:v", bitrate,
+           # 実機 (Elfcast) は High プロファイルのフレームで
+           # デコーダが落ちて USB ごと再列挙する (2026-12-30 実機確認)。
+           # Baseline / Level 3.0 なら連続送信できる。
+           "-profile:v", "baseline", "-level", "3.0", "-b:v", bitrate,
+           # 1枚だけのABRではIDRが20KB超になり、実機が受け付けず
+           # USBごと再列挙する。CRFでIDRを約10KB以下に抑える
+           # (2026-12-30 実機確認: CRF30の9.8KBは可、CRF28の11KBは不可)。
+           "-crf", "32",
            "-g", "1", "-x264-params", "keyint=1:min-keyint=1:scenecut=0",
            "-f", "h264", "-"]
     proc = subprocess.run(cmd, input=img.tobytes(), capture_output=True)

@@ -57,9 +57,14 @@ Touch Lab の記事「3COINSの『スマホ用サブモニター』をお天気�
 
 ## ⚠ 買う前に読んでください（重要）
 
-- **実機未確認です。** このプロジェクトはモニター実物を入手する前に
-  作成したもので、Raspberry Pi から実際に映ることはまだ確認できて
-  いません。買っても映らない可能性があります。
+- **2026-12-30に実機確認済みです。** Raspberry Pi 4B から天気4ページと
+  地震情報を表示し、日本語表示も正常でした。そのまま常駐化
+  （crontab の @reboot＋5分watchdog）して運用しています。
+  P2P地震情報・Wolfx への接続も確認済みです。
+- 実機確認時の教訓: USBケーブル／変換アダプタが悪いと、送信していない
+  状態でもUSB切断・再列挙を繰り返します。映らないときはプログラムの前に
+  ケーブルと変換アダプタを替えてみてください。H.264 は Baseline /
+  Level 3.0 / CRF 32 に落とすと安定しました。
 - モニターの公式対応は iPhone 15〜17 のみで、Android・PC・Raspberry Pi
   は対象外です。本来の用途以外の使用はメーカー保証・サポートの対象外に
   なる可能性があります。
@@ -69,14 +74,18 @@ Touch Lab の記事「3COINSの『スマホ用サブモニター』をお天気�
   が公開している USB 画面転送形式と同じで、手順は
   [elf-monitor](https://github.com/msonrm/elf-monitor)（Android Chrome /
   Chromebook で動作報告あり）の README に公開されています。本プロジェクトの
-  USB 送信部はその仕様説明に基づいて実装しましたが、Linux / Raspberry Pi
-  での動作報告はまだ確認できていません。
+  USB 送信部はその仕様説明に基づいて実装し、Linux / Raspberry Pi 4B
+  での動作を2026-12-30に確認しました。
 - Touch Lab の Mac 版・ESP32 版プログラムは配布されていません。
 - 電源はモニター側に無く、USB 接続先から給電されます（定格 DC 5V/1A）。
   Raspberry Pi の USB ポートの給電能力と、データ通信対応ケーブル
   （付属ケーブル推奨）が必要です。充電専用ケーブルでは認識しません。
 
 ## 実機を入手したら最初にやること（USBディスクリプタ確認）
+
+2026-12-30の実機では想定どおりでした（`05ac:12ad` Elfcast、
+interface class ff / subclass 2a / protocol ff、bulk IN 0x81・
+OUT 0x01）。
 
 Pi にモニターをつないで電源を入れ、次を確認してください。
 
@@ -153,8 +162,16 @@ python3 -m venv .venv
 `--no-eew`（緊急地震速報を受信・表示しない）、
 `--no-realtime`（WebSocket購読をせずポーリングのみ）。
 
-常駐させる場合は同梱の systemd ユニットを調整して使ってください
-（`systemd/suriko-weather.service`。ユーザー名とパスは環境に合わせて変更）。
+常駐させる場合は、同梱の `start.sh`（二重起動防止付き）を crontab に
+登録する方法（実機で運用中）と、systemd ユニット
+（`systemd/suriko-weather.service`。ユーザー名とパスは環境に合わせて変更）
+のどちらでも使えます。
+
+```bash
+crontab -e
+# @reboot sh /home/<user>/suriko-weather-pi/start.sh
+# */5 * * * * sh /home/<user>/suriko-weather-pi/start.sh
+```
 
 ## 仕組み
 

@@ -22,6 +22,10 @@ ACCENT = (255, 196, 64)
 RAIN = (90, 170, 255)
 
 _FONT_CANDIDATES = [
+    # リポジトリ直下 / カレントに置いたフォント (Pi に fonts-noto-cjk が
+    # 無い環境向け。無いと日本語が文字化けする)
+    str(Path(__file__).resolve().parents[2] / "fonts" / "NotoSansCJK-Regular.ttc"),
+    str(Path.cwd() / "fonts" / "NotoSansCJK-Regular.ttc"),
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",

@@ -3,7 +3,7 @@
 形式は quicktime_video_hack が公開している USB 画面転送形式と同じで、
 elf-monitor (https://github.com/msonrm/elf-monitor) の README に
 手順が公開されている。ここではその仕様説明に基づいて Python で
-実装したもので、実機未確認。数値はリトルエンディアン、4文字タグは
+実装したもので、2026-12-30に実機確認済み。数値はリトルエンディアン、4文字タグは
 線上では逆順に並ぶ。
 """
 from __future__ import annotations
