@@ -11,7 +11,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .jma import Forecast, JST
+from .jma import DayForecast, Forecast, JST
 from .quake import Earthquake, PREF_NAMES, intensity_label, intensity_rank
 
 WIDTH, HEIGHT = 240, 296
@@ -229,23 +229,36 @@ def _word_kind(word: str) -> str:
     return "cloud"
 
 
-def _target_day(fc: Forecast, now: datetime):
-    """表示対象の日。夕方発表なら明日、朝・昼発表なら今日。"""
-    from datetime import timedelta
-    target = fc.report_time.date()
-    if fc.report_time.hour >= 15:
-        target += timedelta(days=1)
+def _day_for_date(fc: Forecast, target):
+    """対象日の短期予報。無ければ週間予報から補う（深夜の明日など）。
+
+    17時発表の短期予報は「今夜・明日・明後日」で、翌0〜5時は
+    明日（明後日分）の降水確率・気温が短期予報に入らない。その間は
+    週間予報の天気・降水確率・気温で補う。
+    """
     for day in fc.days:
         if day.date.date() == target:
-            return day, target
-    for day in fc.days:
-        if day.date.date() >= now.date():
-            return day, day.date.date()
-    return (fc.days[0], fc.days[0].date.date()) if fc.days else (None, target)
+            return day
+    for week in fc.weekly:
+        if week.date.date() == target:
+            return DayForecast(week.date, week.weather_code,
+                               weather_label(week.weather_code))
+    return None
 
 
-def _day_temps(fc: Forecast, target) -> tuple[str, str]:
-    """対象日の最高・最低気温（地点予報、無ければ時系列予報の極値）。"""
+def _weekly_day(fc: Forecast, target):
+    for week in fc.weekly:
+        if week.date.date() == target:
+            return week
+    return None
+
+
+def _day_temps(fc: Forecast, target) -> tuple[str, str, str]:
+    """対象日の最高・最低気温と地点名。
+
+    地点予報を優先し、無ければ週間予報（地点が違うことがある）、
+    それも無ければ時系列予報の極値で補う。
+    """
     hi = lo = ""
     for t, v in fc.temps:
         if t.date() == target and v:
@@ -253,12 +266,17 @@ def _day_temps(fc: Forecast, target) -> tuple[str, str]:
                 hi = v
             elif t.hour == 0:
                 lo = v
-    if not hi or not lo:
-        curve = [v for t, v in fc.hourly_temps if t.date() == target]
-        if curve:
-            hi = hi or str(round(max(curve)))
-            lo = lo or str(round(min(curve)))
-    return hi, lo
+    if hi and lo:
+        return hi, lo, fc.temp_point_name
+    week = _weekly_day(fc, target)
+    if week and (week.temp_max or week.temp_min):
+        return (hi or week.temp_max, lo or week.temp_min,
+                fc.weekly_temp_point_name or fc.temp_point_name)
+    curve = [v for t, v in fc.hourly_temps if t.date() == target]
+    if len(curve) >= 4:
+        hi = hi or str(round(max(curve)))
+        lo = lo or str(round(min(curve)))
+    return hi, lo, fc.temp_point_name
 
 
 def _footer(draw, fc: Forecast, temp_point: str, observed: bool = True):
@@ -273,49 +291,64 @@ def _footer(draw, fc: Forecast, temp_point: str, observed: bool = True):
 
 
 def render_forecast_page(fc: Forecast, mode: str = "pop",
-                         now: datetime | None = None) -> Image.Image:
-    """天気ページ。mode='pop' は降水確率、'temp' は気温グラフ。"""
+                         now: datetime | None = None,
+                         target=None) -> Image.Image:
+    """天気ページ。mode='pop' は降水確率、'temp' は気温グラフ。
+
+    target は表示する日（date）。省略時は今日。
+    """
     now = now or datetime.now(JST)
+    target = target or now.date()
     img = Image.new("RGB", (WIDTH, HEIGHT), BG)
     d = ImageDraw.Draw(img)
-    day, target = _target_day(fc, now)
+    day = _day_for_date(fc, target)
     _center(d, 8, f"千葉県{fc.area_name}", _font(13), MUTED)
     diff = (target - now.date()).days
     label = {0: "今日", 1: "明日", 2: "明後日"}.get(diff, "")
     title = f"{label} {target:%d日}({'月火水木金土日'[target.weekday()]})"
     _center(d, 26, title.strip(), _font(20))
+    hi, lo, temp_point = _day_temps(fc, target)
     if day:
         draw_weather_icon(d, day.weather_code, 62, 96, 30, day.weather)
-        hi, lo = _day_temps(fc, target)
-        if hi:
-            _right(d, 212, 58, f"{hi}°", _font(42), RED)
-        if lo:
-            _right(d, 212, 104, f"{lo}°", _font(34), BLUE)
+    if hi:
+        _right(d, 212, 58, f"{hi}°", _font(42), RED)
+    if lo:
+        _right(d, 212, 104, f"{lo}°", _font(34), BLUE)
+    if day:
         text = day.weather.replace("　", " ").strip()
-        _center(d, 138, text, _fit_font(d, text, (19, 17, 15, 13), WIDTH - 28))
+        _center(d, 132, text, _fit_font(d, text, (19, 17, 15, 13), WIDTH - 28))
     # 3時間ごとのパネル
-    d.rounded_rectangle([10, 166, 230, 242], radius=12, fill=PANEL)
+    d.rounded_rectangle([10, 172, 230, 242], radius=12, fill=PANEL)
     hours = list(range(0, 24, 3))
     xs = [26 + i * 27 for i in range(8)]
     hourly = {t.hour: w for t, w in fc.hourly_weather if t.date() == target}
+    if not hourly:
+        _center(d, 192, "3時間ごとの天気は未発表", _font(12), MUTED)
     for x, h in zip(xs, hours):
-        _center_at(d, x, 170, str(h), _font(11), MUTED)
+        _center_at(d, x, 175, str(h), _font(11), MUTED)
         word = hourly.get(h, "")
         if word:
             kind = _word_kind(word)
             if kind == "rain":
                 kind = "cloud_rain"
-            _icon(d, kind, x, 198, 8, night=(h < 6 or h >= 18),
+            _icon(d, kind, x, 201, 8, night=(h < 6 or h >= 18),
                   panel_bg=PANEL)
     if mode == "pop":
         pops = {t.hour: p for t, p in fc.pops if t.date() == target}
-        for i, h in enumerate((0, 6, 12, 18)):
-            x0 = 16 + i * 54
-            d.rounded_rectangle([x0, 214, x0 + 48, 238], radius=6,
+        week = _weekly_day(fc, target)
+        if not any(pops.values()) and week and week.pop:
+            # 6時間ごとの降水確率が無い日は週間の1日の値を出す
+            d.rounded_rectangle([16, 218, 224, 240], radius=6,
                                 fill=(16, 30, 54))
-            value = pops.get(h, "")
-            _center_at(d, x0 + 24, 217, f"{value}%" if value else "--",
-                       _font(15))
+            _center(d, 221, f"降水確率 {week.pop}%（1日）", _font(15))
+        else:
+            for i, h in enumerate((0, 6, 12, 18)):
+                x0 = 16 + i * 54
+                d.rounded_rectangle([x0, 218, x0 + 48, 240], radius=6,
+                                    fill=(16, 30, 54))
+                value = pops.get(h, "")
+                _center_at(d, x0 + 24, 221, f"{value}%" if value else "--",
+                           _font(15))
     else:
         curve = {t.hour: v for t, v in fc.hourly_temps
                  if t.date() == target}
@@ -324,22 +357,30 @@ def render_forecast_page(fc: Forecast, mode: str = "pop",
             values = [v for _, v in points]
             lo_v, hi_v = min(values), max(values)
             span = max(hi_v - lo_v, 1.0)
-            coords = [(x, 236 - (v - lo_v) / span * 14) for x, v in points]
+            coords = [(x, 238 - (v - lo_v) / span * 14) for x, v in points]
             d.line(coords, fill=(255, 150, 64), width=2)
             for (x, v), (_, y) in zip(points, coords):
                 d.ellipse([x - 2, y - 2, x + 2, y + 2],
                           fill=(255, 150, 64))
                 _center_at(d, x, y - 16, f"{v:.0f}°", _font(11), MUTED)
-    _footer(d, fc, fc.temp_point_name)
+        else:
+            _center(d, 221, "気温の推移は未発表", _font(13), MUTED)
+    _footer(d, fc, temp_point)
     return img
 
 
 def render_today(fc: Forecast, now: datetime | None = None) -> Image.Image:
-    return render_forecast_page(fc, "pop", now)
+    """今日の降水確率ページ。"""
+    now = now or datetime.now(JST)
+    return render_forecast_page(fc, "pop", now, now.date())
 
 
 def render_tomorrow(fc: Forecast, now: datetime | None = None) -> Image.Image:
-    return render_forecast_page(fc, "temp", now)
+    """明日の降水確率ページ。"""
+    from datetime import timedelta
+    now = now or datetime.now(JST)
+    return render_forecast_page(fc, "pop", now,
+                                now.date() + timedelta(days=1))
 
 
 def render_weekly(fc: Forecast) -> Image.Image:
@@ -360,7 +401,7 @@ def render_weekly(fc: Forecast) -> Image.Image:
                font=_fit_font(d, label, (14, 13, 12, 11), 66))
         hi, lo = day.temp_max, day.temp_min
         if not hi or not lo:  # 初日は短期予報の気温で補う
-            fill_hi, fill_lo = _day_temps(fc, day.date.date())
+            fill_hi, fill_lo, _ = _day_temps(fc, day.date.date())
             hi, lo = hi or fill_hi, lo or fill_lo
         if hi:
             _right(d, 198, y - 1, f"{hi}°", _font(15), RED)
@@ -446,27 +487,34 @@ def render_quake(quake: Earthquake | None,
         d.text((18, 206), "各地の最大震度", font=_font(13), fill=MUTED)
         chips = quake.prefs[:8]
         for i, p in enumerate(chips):
-            x = 16 + (i % 4) * 57
+            x = 12 + (i % 4) * 56
             yy = 226 + (i // 4) * 20
             short = p.name.rstrip("県府都") or p.name
-            d.text((x, yy), f"{short} {intensity_label(p.max_intensity)}",
-                   font=_font(12), fill=_intensity_color(p.max_intensity))
+            chip = f"{short} {intensity_label(p.max_intensity)}"
+            chip_size = next((s for s in (12, 11, 10, 9)
+                              if _text_w(d, chip, _font(s)) <= 54), 9)
+            d.text((x, yy), chip,
+                   font=_font(chip_size),
+                   fill=_intensity_color(p.max_intensity))
     elif recent and len(recent) > 1:
         d.text((18, 206), "直近の地震", font=_font(13), fill=MUTED)
         yy = 226
         for q in recent[1:3]:
             when = f"{q.origin_time:%m/%d %H:%M}" if q.origin_time else ""
-            d.text((18, yy),
-                   f"{when} {q.hypocenter} 震度{intensity_label(q.max_intensity)}",
-                   font=_font(13), fill=FG)
+            line = (f"{when} {q.hypocenter} "
+                    f"震度{intensity_label(q.max_intensity)}")
+            line_size = next((s for s in (13, 12, 11, 10, 9)
+                              if _text_w(d, line, _font(s)) <= WIDTH - 36), 9)
+            d.text((18, yy), line, font=_font(line_size), fill=FG)
             yy += 20
 
-    footer = f"出典:{quake.source}"
+    # パネルは角が大きく丸く、下端では左右が切れるため出典は短く・内側に
+    footer = f"出典:{quake.source.replace('（P2P地震情報経由）', '（P2P経由）')}"
     if quake.report_time:
         footer += f" {quake.report_time:%m/%d %H:%M}発表"
-    footer_size = next((s for s in (12, 11, 10)
-                        if _text_w(d, footer, _font(s)) <= WIDTH - 24), 10)
-    _center(d, 270, footer, _font(footer_size), MUTED)
+    footer_size = next((s for s in (11, 10, 9, 8)
+                        if _text_w(d, footer, _font(s)) <= WIDTH - 64), 8)
+    _center(d, 268, footer, _font(footer_size), MUTED)
     return img
 
 
@@ -533,11 +581,20 @@ def _center_at(draw, cx: float, y: float, text: str, font, fill=FG):
 def render_pages(fc: Forecast, now: datetime | None = None,
                  quakes: list[Earthquake] | None = None,
                  local_pref_code: str = "12") -> list[Image.Image]:
-    """天気3ページ（+ quakes を渡すと地震ページ）。"""
+    """天気4ページ（+ quakes を渡すと地震ページ）。
+
+    今日の降水確率・気温、明日の降水確率、週間の順。
+    """
+    now = now or datetime.now(JST)
     if fc.is_stale(now):
         pages = [render_message("お天気モニター", "新しい予報を取得できません")]
     else:
-        pages = [render_today(fc, now), render_tomorrow(fc),
+        from datetime import timedelta
+        today = now.date()
+        tomorrow = today + timedelta(days=1)
+        pages = [render_forecast_page(fc, "pop", now, today),
+                 render_forecast_page(fc, "temp", now, today),
+                 render_forecast_page(fc, "pop", now, tomorrow),
                  render_weekly(fc)]
     if quakes is not None:
         pages.append(render_quake(quakes[0] if quakes else None,

@@ -5,6 +5,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from types import SimpleNamespace
+from unittest import mock
+
+from suriko_weather import app as app_module
 from suriko_weather import protocol as P
 from suriko_weather.eew import parse_wolfx_eew, sample_eew
 from suriko_weather.encoder import encode_image, split_annexb
@@ -88,8 +92,29 @@ class TestJma(unittest.TestCase):
 
 class TestRender(unittest.TestCase):
     def test_pages_size(self):
+        # 今日（降水確率・気温）→明日（降水確率）→週間
         pages = render_pages(sample_forecast())
-        self.assertEqual(len(pages), 3)
+        self.assertEqual(len(pages), 4)
+        for page in pages:
+            self.assertEqual(page.size, (WIDTH, HEIGHT))
+
+    def test_tomorrow_falls_back_to_weekly(self):
+        # 深夜（17時発表の翌0〜5時）は明日の降水確率が
+        # 短期予報に無いので、週間予報で補って描けること
+        from datetime import datetime, timedelta, timezone
+        now = datetime(2026, 12, 31, 2, 52,
+                       tzinfo=timezone(timedelta(hours=9)))
+        fc = sample_forecast(now)
+        tomorrow = now.date() + timedelta(days=1)
+        fc.days = [d for d in fc.days if d.date.date() != tomorrow]
+        fc.pops = [(t, p) for t, p in fc.pops if t.date() != tomorrow]
+        fc.temps = [(t, v) for t, v in fc.temps if t.date() != tomorrow]
+        fc.hourly_weather = [(t, w) for t, w in fc.hourly_weather
+                             if t.date() != tomorrow]
+        fc.hourly_temps = [(t, v) for t, v in fc.hourly_temps
+                           if t.date() != tomorrow]
+        pages = render_pages(fc, now=now)
+        self.assertEqual(len(pages), 4)
         for page in pages:
             self.assertEqual(page.size, (WIDTH, HEIGHT))
 
@@ -149,7 +174,7 @@ class TestQuake(unittest.TestCase):
                     render_quake(None)):
             self.assertEqual(img.size, (WIDTH, HEIGHT))
         pages = render_pages(sample_forecast(), quakes=quakes)
-        self.assertEqual(len(pages), 4)
+        self.assertEqual(len(pages), 5)  # 天気4＋地震
 
 
 P2P_JSON = [
@@ -235,6 +260,50 @@ class TestWolfxEew(unittest.TestCase):
         for img in (render_eew(sample_eew()),
                     render_eew(parse_wolfx_eew(WOLFX_EEW_JSON))):
             self.assertEqual(img.size, (WIDTH, HEIGHT))
+
+
+class TestStartupRetry(unittest.TestCase):
+    """Pi再起動直後のDNS未解決等で常駐が落ちないこと。"""
+
+    def test_retry_delay_backoff_capped(self):
+        delays = [app_module._weather_retry_delay(i) for i in range(6)]
+        self.assertEqual(delays, [5.0, 10.0, 20.0, 30.0, 30.0, 30.0])
+
+    def test_initial_weather_failure_waits_in_daemon(self):
+        dns_error = OSError("Temporary failure in name resolution")
+        with mock.patch.object(app_module, "_load_weather_pages",
+                               side_effect=dns_error):
+            fc, pages, ready = app_module._load_initial_weather_pages(
+                SimpleNamespace(once=False))
+        self.assertIsNone(fc)
+        self.assertFalse(ready)
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(pages[0].size, (WIDTH, HEIGHT))
+
+    def test_initial_weather_failure_raises_in_once(self):
+        with mock.patch.object(app_module, "_load_weather_pages",
+                               side_effect=OSError("DNS")):
+            with self.assertRaises(OSError):
+                app_module._load_initial_weather_pages(
+                    SimpleNamespace(once=True))
+
+    def test_open_transport_retries_in_daemon(self):
+        transport = mock.Mock()
+        transport.open.side_effect = [RuntimeError("no device"),
+                                      RuntimeError("no device"), None]
+        sleeps = []
+        app_module._open_transport(transport, object(), retry=True,
+                                   sleep=sleeps.append)
+        self.assertEqual(transport.open.call_count, 3)
+        self.assertEqual(sleeps, [5.0, 10.0])
+
+    def test_open_transport_no_retry_in_once(self):
+        transport = mock.Mock()
+        transport.open.side_effect = RuntimeError("no device")
+        with self.assertRaises(RuntimeError):
+            app_module._open_transport(transport, object(), retry=False,
+                                       sleep=lambda s: None)
+        self.assertEqual(transport.open.call_count, 1)
 
 
 class TestWebSocketFrame(unittest.TestCase):

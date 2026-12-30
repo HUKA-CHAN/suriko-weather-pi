@@ -8,7 +8,8 @@
   # 実機へ常時表示（Pi 上）
   python -m suriko_weather --transport usb
 
-常時表示では天気3ページ＋地震ページを切り替える。地震情報は
+常時表示では天気4ページ（今日の降水確率／気温、明日の降水確率、週間）＋
+地震ページを切り替える。地震情報は
 P2P地震情報の WebSocket で即時受信し（HTTP履歴＋気象庁JSONの
 ポーリングがフォールバック）、新しい地震（既定: 最大震度3以上）が
 あれば地震ページを割り込み表示する。緊急地震速報は Wolfx の
@@ -29,7 +30,7 @@ from .eew import (WOLFX_EEW_WS_URL, fetch_latest_eew, parse_wolfx_eew,
 from .jma import fetch_forecast, sample_forecast
 from .quake import (P2P_WS_URL, fetch_quakes, intensity_rank, merge_quakes,
                     parse_p2p_message, sample_quakes, should_alert)
-from .render import render_eew, render_pages, render_quake
+from .render import render_eew, render_message, render_pages, render_quake
 from .transport import FileTransport, UsbTransport, probe_usb
 from .wsclient import run_websocket
 
@@ -83,6 +84,59 @@ def _load_weather_pages(args):
     return fc, render_pages(fc)
 
 
+# 天気取得に失敗したときの再試行間隔（秒）。Pi 再起動直後は DNS が
+# まだ引けず初回取得が落ちることがあるため、常駐では終了せず
+# 短い間隔から再試行し、最大でも 30 秒間隔で回復を待つ。
+WEATHER_RETRY_DELAYS = (5.0, 10.0, 20.0, 30.0)
+
+
+def _weather_retry_delay(attempt: int) -> float:
+    """attempt 回目の失敗（0 始まり）後の再試行までの秒数。"""
+    return WEATHER_RETRY_DELAYS[min(max(attempt, 0),
+                                     len(WEATHER_RETRY_DELAYS) - 1)]
+
+
+def _load_initial_weather_pages(args):
+    """起動時の天気取得。常駐モードでは失敗しても落ちない。
+
+    戻り値は (予報 or None, ページ一覧, 取得済みか)。
+    取得できなければ待機ページを返し、ループ側が短間隔で再試行する。
+    --once では従来どおり例外を上げて失敗を呼び出し側へ伝える。
+    """
+    try:
+        fc, pages = _load_weather_pages(args)
+        return fc, pages, True
+    except Exception as e:
+        if args.once:
+            raise
+        print(f"天気予報の初回取得に失敗（待機表示で再試行します）: {e}",
+              file=sys.stderr)
+        waiting = render_message("天気予報", "取得中です。ネットワーク接続を待っています")
+        return None, [waiting], False
+
+
+def _open_transport(transport, first_frame, retry: bool,
+                    sleep=time.sleep) -> None:
+    """送信先を開く。常駐モードでは USB 列挙待ち等で落ちず再試行する。"""
+    attempt = 0
+    while True:
+        try:
+            transport.open(first_frame)
+            return
+        except Exception as e:
+            if not retry:
+                raise
+            delay = _weather_retry_delay(attempt)
+            attempt += 1
+            print(f"モニター接続に失敗（{delay:.0f}秒後に再試行）: {e}",
+                  file=sys.stderr)
+            try:
+                transport.close()
+            except Exception:
+                pass
+            sleep(delay)
+
+
 def _load_quakes(args):
     """地震一覧。取得失敗時は空リスト（表示は「取得できません」）。"""
     if args.sample:
@@ -106,7 +160,7 @@ def run(args) -> int:
         print(probe_usb())
         return 0
     out = Path(args.out_dir)
-    fc, pages = _load_weather_pages(args)
+    fc, pages, weather_ready = _load_initial_weather_pages(args)
     quakes = [] if args.no_quake else _load_quakes(args)
     if not args.no_quake:
         pages = pages + [render_quake(
@@ -115,8 +169,11 @@ def run(args) -> int:
     if not args.no_eew and args.sample:
         pages = pages + [render_eew(sample_eew())]
         print("緊急地震速報: サンプルページを追加")
-    print(f"予報: {fc.office_name} {fc.report_time:%Y-%m-%d %H:%M}発表 "
-          f"千葉県{fc.area_name} / ページ{len(pages)}枚")
+    if fc is not None:
+        print(f"予報: {fc.office_name} {fc.report_time:%Y-%m-%d %H:%M}発表 "
+              f"千葉県{fc.area_name} / ページ{len(pages)}枚")
+    else:
+        print(f"予報: 取得待ち / ページ{len(pages)}枚")
     if quakes:
         q = quakes[0]
         print(f"地震: {q.origin_time:%Y-%m-%d %H:%M} {q.hypocenter} "
@@ -134,7 +191,7 @@ def run(args) -> int:
 
     transport = (UsbTransport(fps=args.fps) if args.transport == "usb"
                  else FileTransport(out / "packets.bin", fps=args.fps))
-    transport.open(frames[0])
+    _open_transport(transport, frames[0], retry=not args.once)
     try:
         if args.once:
             for i, frame in enumerate(frames):
@@ -145,12 +202,14 @@ def run(args) -> int:
                     time.sleep(1.0)
             print(f"送信完了（{args.transport}）")
             return 0
-        return _loop(args, transport, frames, quakes)
+        return _loop(args, transport, frames, quakes,
+                     weather_ready=weather_ready)
     finally:
         transport.close()
 
 
-def _loop(args, transport, frames, quakes) -> int:
+def _loop(args, transport, frames, quakes,
+          weather_ready: bool = True) -> int:
     """1fps で現在のページを送り続け、切替・予報更新・地震確認を行う。
 
     frames の末尾が地震ページ（--no-quake 時は天気のみ）。
@@ -158,8 +217,17 @@ def _loop(args, transport, frames, quakes) -> int:
     --quake-alert-seconds の間だけ表示し続けてから通常切替へ戻る。
     """
     start = time.monotonic()
-    last_refresh = start
+    # 天気がまだ取れていなければ通常の更新間隔（30分）を待たず、
+    # 5秒後から短間隔で再試行する。取得済みでも更新に失敗したら
+    # 同じ短間隔リトライへ切り替える（下の更新処理参照）。
+    weather_attempt = 0 if weather_ready else 1  # 初回失敗を1回目と数える
+    next_weather_at = (start + args.refresh_minutes * 60 if weather_ready
+                       else start + _weather_retry_delay(0))
+    # 起動直後に地震が取れていなければ、60秒待たず10秒後に再確認する
     last_quake_check = start
+    if not quakes and not args.no_quake and not args.sample:
+        last_quake_check = start - max(
+            0.0, args.quake_seconds - min(10.0, args.quake_seconds))
     page_index = 0
     next_page_at = start + args.page_seconds
     alert_until = 0.0
@@ -262,16 +330,24 @@ def _loop(args, transport, frames, quakes) -> int:
                         rank = intensity_rank(q.max_intensity)
                         if rank > seen.get(q.event_id, 0):
                             seen[q.event_id] = rank
-            if now - last_refresh >= args.refresh_minutes * 60:
-                last_refresh = now
+            if now >= next_weather_at:
                 try:
                     _, pages = _load_weather_pages(args)
                     weather = [encode_image(p) for p in pages]
                     frames = weather + ([] if args.no_quake else [frames[-1]])
                     page_index = 0
+                    weather_ready = True
+                    weather_attempt = 0
+                    next_weather_at = now + args.refresh_minutes * 60
                     print("予報を更新しました")
-                except Exception as e:  # 取得失敗時は前の予報を表示し続ける
-                    print(f"予報更新に失敗（表示継続）: {e}", file=sys.stderr)
+                except Exception as e:
+                    # 取得失敗時は前の表示を続け、通常間隔を待たず
+                    # 5→10→20→30秒間隔で再試行する
+                    delay = _weather_retry_delay(weather_attempt)
+                    weather_attempt += 1
+                    next_weather_at = now + delay
+                    print(f"予報更新に失敗（表示継続、{delay:.0f}秒後に"
+                          f"再試行）: {e}", file=sys.stderr)
             if (not args.no_quake
                     and now - last_quake_check >= args.quake_seconds):
                 last_quake_check = now
@@ -303,7 +379,24 @@ def _loop(args, transport, frames, quakes) -> int:
                     next_page_at = now + args.page_seconds
                 frame = frames[page_index]
             pts_ns = int((now - start) * 1_000_000_000)
-            transport.send_frame(frame, pts_ns)
+            try:
+                transport.send_frame(frame, pts_ns)
+            except Exception as e:
+                # USB再列挙等で送信が尽きても常駐を終了させない。
+                # 少し待って握手からやり直し、次の周回で送り直す
+                # （watchdog の5分待ちにしない）。
+                print(f"フレーム送信に失敗（再接続します）: {e}",
+                      file=sys.stderr)
+                time.sleep(5.0)
+                try:
+                    transport.close()
+                except Exception:
+                    pass
+                try:
+                    transport.open(frame)
+                except Exception as e2:
+                    print(f"モニター再接続に失敗（次周回で再試行）: {e2}",
+                          file=sys.stderr)
             time.sleep(1.0 / max(args.fps, 1))
     except KeyboardInterrupt:
         print("終了します")
