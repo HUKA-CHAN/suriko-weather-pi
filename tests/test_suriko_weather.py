@@ -18,8 +18,12 @@ from suriko_weather.quake import (intensity_label, intensity_rank,
                                   parse_p2p_history, parse_p2p_message,
                                   parse_quake_list, sample_quakes,
                                   scale_to_intensity, should_alert)
-from suriko_weather.render import (HEIGHT, WIDTH, render_eew, render_pages,
-                                   render_quake, weather_label)
+from suriko_weather.render import (HEIGHT, PREF_CENTROIDS, WIDTH,
+                                   _JAPAN_OUTLINES, _area_latlon,
+                                   _badge_style, _square_badge,
+                                   _quake_viewport, render_eew, render_pages,
+                                   render_quake, render_quake_map,
+                                   weather_label)
 from suriko_weather.transport import FileTransport
 from suriko_weather.wsclient import encode_frame
 
@@ -174,7 +178,73 @@ class TestQuake(unittest.TestCase):
                     render_quake(None)):
             self.assertEqual(img.size, (WIDTH, HEIGHT))
         pages = render_pages(sample_forecast(), quakes=quakes)
-        self.assertEqual(len(pages), 5)  # 天気4＋地震
+        # 天気4（今日→明日→週間）＋地震情報＋震度分布地図
+        self.assertEqual(len(pages), 6)
+
+    def test_render_quake_map(self):
+        quakes = sample_quakes()
+        for img in (render_quake_map(quakes[0]),
+                    render_quake_map(quakes[0], alert=True),
+                    render_quake_map(None)):
+            self.assertEqual(img.size, (WIDTH, HEIGHT))
+        self.assertEqual(len(PREF_CENTROIDS), 47)
+        # 海岸線は実データ（Natural Earth 簡略化）で島ごとに分かれている
+        self.assertGreater(len(_JAPAN_OUTLINES), 100)
+        self.assertGreater(sum(len(o) for o in _JAPAN_OUTLINES), 3000)
+        honshu = max(_JAPAN_OUTLINES, key=len)
+        lons = [lon for lon, _ in honshu]
+        lats = [lat for _, lat in honshu]
+        self.assertTrue(130 < min(lons) < 132 and 141 < max(lons) < 143)
+        self.assertTrue(33 < min(lats) < 34 and 41 < max(lats) < 42)
+        # 震源が遠方でも描ける
+        far = sample_quakes()[0]
+        far.latitude, far.longitude = 20.0, 155.0
+        self.assertEqual(render_quake_map(far).size, (WIDTH, HEIGHT))
+        # 全国表示ではなく震源周辺の拡大表示（緯度幅は数度程度）
+        lat_min, lat_max, lon_min, lon_max = _quake_viewport(
+            [(36.3, 140.4)], (36.4, 140.7))
+        self.assertLess(lat_max - lat_min, 6)
+        self.assertTrue(lat_min < 36.4 < lat_max)
+        self.assertTrue(lon_min < 140.7 < lon_max)
+        # バッジ配色（記事写真: 1=白、2=水色、3=青、5-=黄、5+=橙）
+        self.assertEqual(_badge_style("1")[0], (245, 245, 245))
+        self.assertEqual(_badge_style("3")[0], (35, 105, 220))
+        self.assertEqual(_badge_style("5-")[0], (255, 225, 0))
+        self.assertEqual(_badge_style("5+")[0], (255, 145, 0))
+        # 地域名の方角で代表点がずれる（北部は南部より北）
+        north = _area_latlon("08", "茨城県北部")
+        south = _area_latlon("08", "茨城県南部")
+        self.assertGreater(north[0], south[0])
+
+    def test_badge_digit_centered(self):
+        # 震度バッジの数字はインク範囲がバッジ中央に来る
+        # （アセンダ基準で置くと下にずれる回帰の防止）
+        from PIL import Image, ImageDraw
+        for value in ("1", "2", "4", "5-", "5+"):
+            img = Image.new("RGB", (60, 60), (0, 0, 0))
+            _square_badge(ImageDraw.Draw(img), 30, 30, value)
+            _, text_color = _badge_style(value)
+            px = img.load()
+            pts = [(x, y) for y in range(22, 39) for x in range(22, 39)
+                   if sum(abs(a - b) for a, b in zip(px[x, y], text_color))
+                   < 320]
+            cx = (min(p[0] for p in pts) + max(p[0] for p in pts)) / 2
+            cy = (min(p[1] for p in pts) + max(p[1] for p in pts)) / 2
+            self.assertAlmostEqual(cx, 30, delta=1.0, msg=value)
+            self.assertAlmostEqual(cy, 30, delta=1.0, msg=value)
+
+    def test_bottom_text_inside_rounded_corners(self):
+        # 最下行の文字は丸角パネルで切れないよう左右32px内側に収める
+        # （震度分布図の発生日時＋出典、天気・週間・地震情報の出典）
+        quakes = sample_quakes()
+        pages = render_pages(sample_forecast(), quakes=quakes)
+        for img in pages:
+            px = img.load()
+            xs = [x for y in range(266, HEIGHT) for x in range(WIDTH)
+                  if sum(px[x, y]) > 300]
+            self.assertTrue(xs)
+            self.assertGreaterEqual(min(xs), 30)
+            self.assertLessEqual(max(xs), WIDTH - 31)
 
 
 P2P_JSON = [
@@ -233,6 +303,10 @@ class TestP2pQuake(unittest.TestCase):
         self.assertEqual(q.max_intensity, "5-")
         self.assertEqual(q.depth_km, 60)
         self.assertEqual(q.local_intensity("12"), "2")
+        # 震度速報の地域単位震度が、震源・震度情報へマージ後も残る
+        self.assertEqual([(a.pref_code, a.name, a.max_intensity)
+                          for a in q.areas],
+                         [("08", "茨城県北部", "3")])
         self.assertEqual(q.title, "震源・震度情報")
         self.assertIn("P2P地震情報", q.source)
 

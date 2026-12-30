@@ -78,6 +78,14 @@ class PrefIntensity:
 
 
 @dataclass
+class AreaIntensity:
+    """地域（一次細分区域など）単位の最大震度。分布図のバッジ用。"""
+    pref_code: str
+    name: str            # 例: 静岡県西部、茨城県北部
+    max_intensity: str
+
+
+@dataclass
 class Earthquake:
     event_id: str
     report_time: datetime | None = None
@@ -90,6 +98,7 @@ class Earthquake:
     latitude: float | None = None
     longitude: float | None = None
     prefs: list[PrefIntensity] = field(default_factory=list)
+    areas: list[AreaIntensity] = field(default_factory=list)
     source: str = "気象庁"     # 表示用出典（例: 気象庁（P2P地震情報経由））
 
     def local_intensity(self, pref_code: str = "12") -> str:
@@ -249,6 +258,7 @@ def parse_p2p_message(data: dict) -> Earthquake | None:
     except (TypeError, ValueError):
         depth_km = None
     prefs_by_code: dict[str, PrefIntensity] = {}
+    areas_by_key: dict[tuple[str, str], AreaIntensity] = {}
     for point in data.get("points") or []:
         if not isinstance(point, dict):
             continue
@@ -262,6 +272,18 @@ def parse_p2p_message(data: dict) -> Earthquake | None:
             prefs_by_code[code] = PrefIntensity(code, name, inten)
         elif intensity_rank(inten) > intensity_rank(cur.max_intensity):
             cur.max_intensity = inten
+        # 震度速報の points は地域（isArea）単位。分布図のバッジに使う。
+        # 震源・震度情報の市区町村単位は数が多すぎるので保持しない
+        # （地域分は先行する震度速報から merge_quake で引き継がれる）。
+        addr = str(point.get("addr", "") or "").strip()
+        if point.get("isArea") and addr:
+            key = (code, addr)
+            cur_area = areas_by_key.get(key)
+            if cur_area is None:
+                areas_by_key[key] = AreaIntensity(code, addr, inten)
+            elif intensity_rank(inten) > intensity_rank(
+                    cur_area.max_intensity):
+                cur_area.max_intensity = inten
     quake = Earthquake(
         event_id="p2p:" + origin.strftime("%Y%m%d%H%M%S"),
         report_time=_p2p_dt(issue.get("time")) or _p2p_dt(data.get("time")),
@@ -277,6 +299,9 @@ def parse_p2p_message(data: dict) -> Earthquake | None:
             hypo.get("longitude"), (int, float)) else None,
         prefs=sorted(prefs_by_code.values(),
                      key=lambda p: (-intensity_rank(p.max_intensity), p.code)),
+        areas=sorted(areas_by_key.values(),
+                     key=lambda a: (-intensity_rank(a.max_intensity),
+                                    a.pref_code, a.name)),
         source="気象庁（P2P地震情報経由）",
     )
     return quake
@@ -306,6 +331,17 @@ def merge_quake(base: Earthquake, incoming: Earthquake) -> Earthquake:
         elif intensity_rank(p.max_intensity) > intensity_rank(cur.max_intensity):
             cur.max_intensity = p.max_intensity
     base.prefs.sort(key=lambda p: (-intensity_rank(p.max_intensity), p.code))
+    by_area = {(a.pref_code, a.name): a for a in base.areas}
+    for a in incoming.areas:
+        cur = by_area.get((a.pref_code, a.name))
+        if cur is None:
+            base.areas.append(a)
+            by_area[(a.pref_code, a.name)] = a
+        elif intensity_rank(a.max_intensity) > intensity_rank(
+                cur.max_intensity):
+            cur.max_intensity = a.max_intensity
+    base.areas.sort(key=lambda a: (-intensity_rank(a.max_intensity),
+                                   a.pref_code, a.name))
     base.source = incoming.source or base.source
     return base
 
@@ -398,6 +434,18 @@ def sample_quakes(now: datetime | None = None) -> list[Earthquake]:
             PrefIntensity("10", "群馬県", "1"),
             PrefIntensity("11", "埼玉県", "1"),
             PrefIntensity("12", "千葉県", "1"),
+        ],
+        areas=[
+            AreaIntensity("08", "茨城県北部", "3"),
+            AreaIntensity("08", "茨城県南部", "2"),
+            AreaIntensity("09", "栃木県北部", "2"),
+            AreaIntensity("09", "栃木県南部", "1"),
+            AreaIntensity("07", "福島県中通り", "1"),
+            AreaIntensity("07", "福島県浜通り", "1"),
+            AreaIntensity("10", "群馬県南部", "1"),
+            AreaIntensity("11", "埼玉県北部", "1"),
+            AreaIntensity("12", "千葉県北東部", "1"),
+            AreaIntensity("12", "千葉県北西部", "1"),
         ],
     )
     older = Earthquake(

@@ -9,11 +9,12 @@
   python -m suriko_weather --transport usb
 
 常時表示では天気4ページ（今日の降水確率／気温、明日の降水確率、週間）＋
-地震ページを切り替える。地震情報は
+地震情報＋震度分布地図を切り替える。地震情報は
 P2P地震情報の WebSocket で即時受信し（HTTP履歴＋気象庁JSONの
 ポーリングがフォールバック）、新しい地震（既定: 最大震度3以上）が
-あれば地震ページを割り込み表示する。緊急地震速報は Wolfx の
-WebSocket で受信し、最優先で割り込み表示する。
+あれば地震情報と震度分布地図を交互に割り込み表示する。続報
+（震度速報→震源→各地の震度）が届くたびに表示も自動で更新する。
+緊急地震速報は Wolfx の WebSocket で受信し、最優先で割り込み表示する。
 """
 from __future__ import annotations
 
@@ -30,7 +31,8 @@ from .eew import (WOLFX_EEW_WS_URL, fetch_latest_eew, parse_wolfx_eew,
 from .jma import fetch_forecast, sample_forecast
 from .quake import (P2P_WS_URL, fetch_quakes, intensity_rank, merge_quakes,
                     parse_p2p_message, sample_quakes, should_alert)
-from .render import render_eew, render_message, render_pages, render_quake
+from .render import (render_eew, render_message, render_pages, render_quake,
+                     render_quake_map)
 from .transport import FileTransport, UsbTransport, probe_usb
 from .wsclient import run_websocket
 
@@ -148,11 +150,17 @@ def _load_quakes(args):
         return []
 
 
-def _quake_frame(args, quakes, alert=False):
-    page = render_quake(quakes[0] if quakes else None, recent=quakes,
-                        local_pref_code=args.quake_local_pref_code,
-                        alert=alert)
-    return encode_image(page)
+def _quake_pages(args, quakes, alert=False):
+    """地震情報＋震度分布地図の2ページ。"""
+    latest = quakes[0] if quakes else None
+    return [render_quake(latest, recent=quakes,
+                         local_pref_code=args.quake_local_pref_code,
+                         alert=alert),
+            render_quake_map(latest, alert=alert)]
+
+
+def _quake_frames(args, quakes, alert=False):
+    return [encode_image(p) for p in _quake_pages(args, quakes, alert)]
 
 
 def run(args) -> int:
@@ -163,9 +171,7 @@ def run(args) -> int:
     fc, pages, weather_ready = _load_initial_weather_pages(args)
     quakes = [] if args.no_quake else _load_quakes(args)
     if not args.no_quake:
-        pages = pages + [render_quake(
-            quakes[0] if quakes else None, recent=quakes,
-            local_pref_code=args.quake_local_pref_code)]
+        pages = pages + _quake_pages(args, quakes)
     if not args.no_eew and args.sample:
         pages = pages + [render_eew(sample_eew())]
         print("緊急地震速報: サンプルページを追加")
@@ -212,9 +218,10 @@ def _loop(args, transport, frames, quakes,
           weather_ready: bool = True) -> int:
     """1fps で現在のページを送り続け、切替・予報更新・地震確認を行う。
 
-    frames の末尾が地震ページ（--no-quake 時は天気のみ）。
-    新しい地震が閾値以上なら、地震ページ（割り込み版）を
-    --quake-alert-seconds の間だけ表示し続けてから通常切替へ戻る。
+    frames の末尾2枚が地震情報＋震度分布地図（--no-quake 時は天気のみ）。
+    新しい地震が閾値以上なら、地震情報と震度分布地図（割り込み版）を
+    --quake-alert-seconds の間交互に表示してから通常切替へ戻る。
+    割り込み中の続報（震源・各地の震度）では表示を更新して少し延長する。
     """
     start = time.monotonic()
     # 天気がまだ取れていなければ通常の更新間隔（30分）を待たず、
@@ -231,7 +238,9 @@ def _loop(args, transport, frames, quakes,
     page_index = 0
     next_page_at = start + args.page_seconds
     alert_until = 0.0
-    alert_frame = None
+    alert_frames: list = []
+    alert_index = 0
+    next_alert_page_at = 0.0
     eew_until = 0.0
     eew_frame = None
     eew_key: tuple[str, int] | None = None
@@ -285,7 +294,9 @@ def _loop(args, transport, frames, quakes,
         latest = quakes[0]
         seen[latest.event_id] = 0
         if should_alert(seen, latest, min_rank, max_age_minutes=10):
-            alert_frame = _quake_frame(args, quakes, alert=True)
+            alert_frames = _quake_frames(args, quakes, alert=True)
+            alert_index = 0
+            next_alert_page_at = start + args.page_seconds
             alert_until = start + args.quake_alert_seconds
             print(f"新しい地震: {latest.hypocenter} "
                   f"最大震度{latest.max_intensity}")
@@ -319,12 +330,27 @@ def _loop(args, transport, frames, quakes,
                           f"{eew.hypocenter} 最大予測震度{eew.max_intensity}")
                 elif kind == "quake" and not args.no_quake:
                     quakes = merge_quakes(quakes, payload)
-                    frames[-1] = _quake_frame(args, quakes)
+                    frames[-2:] = _quake_frames(args, quakes)
                     latest = quakes[0]
                     if should_alert(seen, latest, min_rank):
-                        alert_frame = _quake_frame(args, quakes, alert=True)
+                        alert_frames = _quake_frames(args, quakes,
+                                                     alert=True)
+                        alert_index = 0
+                        next_alert_page_at = now + args.page_seconds
                         alert_until = now + args.quake_alert_seconds
                         print(f"新しい地震: {latest.hypocenter} "
+                              f"最大震度{latest.max_intensity}")
+                    elif now < alert_until and alert_frames:
+                        # 割り込み中の続報: 震度速報→震源→各地の震度と
+                        # 情報が増えるたびに表示を差し替え、少し延長する
+                        alert_frames = _quake_frames(args, quakes,
+                                                     alert=True)
+                        alert_until = max(
+                            alert_until,
+                            now + min(args.page_seconds * 2,
+                                      args.quake_alert_seconds))
+                        print(f"地震情報の続報: {latest.title} "
+                              f"{latest.hypocenter} "
                               f"最大震度{latest.max_intensity}")
                     for q in quakes:
                         rank = intensity_rank(q.max_intensity)
@@ -334,7 +360,7 @@ def _loop(args, transport, frames, quakes,
                 try:
                     _, pages = _load_weather_pages(args)
                     weather = [encode_image(p) for p in pages]
-                    frames = weather + ([] if args.no_quake else [frames[-1]])
+                    frames = weather + ([] if args.no_quake else frames[-2:])
                     page_index = 0
                     weather_ready = True
                     weather_attempt = 0
@@ -358,10 +384,16 @@ def _loop(args, transport, frames, quakes,
                                or fresh[0].report_time != quakes[0].report_time)
                     quakes = fresh
                     if changed:
-                        frames[-1] = _quake_frame(args, quakes)
+                        frames[-2:] = _quake_frames(args, quakes)
+                        if now < alert_until and alert_frames:
+                            alert_frames = _quake_frames(args, quakes,
+                                                         alert=True)
                     latest = quakes[0]
                     if should_alert(seen, latest, min_rank):
-                        alert_frame = _quake_frame(args, quakes, alert=True)
+                        alert_frames = _quake_frames(args, quakes,
+                                                     alert=True)
+                        alert_index = 0
+                        next_alert_page_at = now + args.page_seconds
                         alert_until = now + args.quake_alert_seconds
                         print(f"新しい地震: {latest.hypocenter} "
                               f"最大震度{latest.max_intensity}")
@@ -371,8 +403,11 @@ def _loop(args, transport, frames, quakes,
                             seen[q.event_id] = rank
             if now < eew_until and eew_frame is not None:
                 frame = eew_frame
-            elif now < alert_until and alert_frame is not None:
-                frame = alert_frame
+            elif now < alert_until and alert_frames:
+                if now >= next_alert_page_at:
+                    alert_index = (alert_index + 1) % len(alert_frames)
+                    next_alert_page_at = now + args.page_seconds
+                frame = alert_frames[alert_index]
             else:
                 if now >= next_page_at:
                     page_index = (page_index + 1) % len(frames)

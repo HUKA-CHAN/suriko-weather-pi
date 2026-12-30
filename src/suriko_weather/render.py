@@ -280,14 +280,17 @@ def _day_temps(fc: Forecast, target) -> tuple[str, str, str]:
 
 
 def _footer(draw, fc: Forecast, temp_point: str, observed: bool = True):
+    # パネルは角が大きく丸く、下端に近い行ほど左右が切れる。
+    # 下部2行は安全幅（左右32px内側）に収まるよう自動で縮小する。
     if observed and fc.observed_temp is not None and fc.observed_time:
         point = fc.observed_point_name or temp_point
-        _center(draw, 248,
-                f"{point}の気温 {fc.observed_temp:.1f}℃"
-                f"（{fc.observed_time:%H:%M}観測）", _font(14))
-    _center(draw, 270,
-            f"気温は{temp_point} 気象庁 {fc.report_time:%d日%H時}発表",
-            _font(11), MUTED)
+        text = (f"{point}の気温 {fc.observed_temp:.1f}℃"
+                f"（{fc.observed_time:%H:%M}観測）")
+        _center(draw, 248, text,
+                _fit_font(draw, text, (14, 13, 12), WIDTH - 56))
+    text = f"気温は{temp_point} 気象庁 {fc.report_time:%d日%H時}発表"
+    _center(draw, 270, text,
+            _fit_font(draw, text, (11, 10, 9), WIDTH - 64), MUTED)
 
 
 def render_forecast_page(fc: Forecast, mode: str = "pop",
@@ -311,12 +314,12 @@ def render_forecast_page(fc: Forecast, mode: str = "pop",
     if day:
         draw_weather_icon(d, day.weather_code, 62, 96, 30, day.weather)
     if hi:
-        _right(d, 212, 58, f"{hi}°", _font(42), RED)
+        _right(d, 212, 54, f"{hi}°", _font(40), RED)
     if lo:
-        _right(d, 212, 104, f"{lo}°", _font(34), BLUE)
+        _right(d, 212, 98, f"{lo}°", _font(30), BLUE)
     if day:
         text = day.weather.replace("　", " ").strip()
-        _center(d, 132, text, _fit_font(d, text, (19, 17, 15, 13), WIDTH - 28))
+        _center(d, 140, text, _fit_font(d, text, (19, 17, 15, 13), WIDTH - 28))
     # 3時間ごとのパネル
     d.rounded_rectangle([10, 172, 230, 242], radius=12, fill=PANEL)
     hours = list(range(0, 24, 3))
@@ -435,6 +438,529 @@ def _intensity_color(value: str):
     return (120, 220, 160)
 
 
+# --- 震度分布地図 ---------------------------------------------------------
+# Touch Lab 第7回の写真に寄せた表示: 上部は震源周辺を拡大した地図
+# （青い海・グレーの陸地）、地域ごとの震度は色付き四角バッジ、震源は
+# 赤い×印。下部は黒地に最大震度バッジ＋震源地名・M・深さ・発生日時。
+# 海岸線は Natural Earth の実データ。バッジ位置は地域名から
+# 都道府県の代表点をずらして置く近似で、観測点そのものの位置ではない。
+_MAP_H = 200  # 地図部分の高さ（下部パネルは 200〜296）
+
+# 海岸線データ: Natural Earth 1:10m land（public domain）を
+# world-atlas 経由で取得し、日本周辺だけ切り出して簡略化
+# （Douglas-Peucker、許容誤差0.005度）したもの。座標は0.002度単位に
+# 量子化し、差分＋zlib＋base85で埋め込んでいる。
+_JAPAN_MAP_B85 = (
+    "c-kG936Ld6edaSOvnn&IDzhrHj#uZadaqvhJNxzddZxSQ=sBbwjb=s~Ni(Avi9;MlSlElfu)qc^(t<!ILY4ptOlV~wb_uK{Scg{&"
+    "f&~_{Aj=>Ng;ri`6|7CjLJML73nK#-o3jz!(H-6Wsx$w`_x-;2?oZ)IKR}=P7YKv8GfVlFbUq2cia_b6wk$}{Nq>)4i=EbjwJamP"
+    "5zU#%v#8iGrG>gxw?etPEEq5H{<#j&e_(QD)-EMGvzZBk{ze+y3&&~HXA8p!(t{_~<87vrd36<^HrwNv750d!4ZE*QH_2jq1!ku0"
+    "fldz$mfQjAmdPAkRYO*G*tnVNpJ9F6A6@6lf~$0ZqEii*lDU1vEfh!d<M=*^FD3cK+$|t0(qz`|iNaj!h<IfbPu0aN6CqHJf9S-e"
+    "1J+j4sW&&T3S+`Yd4W{j23adCvVo{O1C>mC7x+gG+lf*jvqNfRk?o>UyBFGSh7##hdxWb3xvxH9XWxe%W+mC-q8qPRfO0Hjpu!~R"
+    "eH^|e`V3qsNOGyYJRjwU79-j{u;)06I0O;rsky5&?F{frdmD6vdOsdV6>_L2gGM&MF_DxAI*sW$(x5gH{TNJqIIZIlsmR7Lqi2kq"
+    "RcW6^h=q<xo!Nd8%p$Y3SV0z9kwe5<Qt!q-!VWS;;Zl~=4U#K?>$D|~92Ta6`RQihlC?NPLaeD|z(oMKqS%bam}f;zlF}q#nGoJ3"
+    "05^hRkF%Az%op+X9f5bQ0)?7~;eqK!0K%3Z1v&M43c*5PL>Z7Cu|dHMvK(Q~NfsN}Wf#sb93jozZ?Gf$Y2rrn?vib{gV1RAECTa{"
+    "Ox$hhj_a1wqjlUSE~T@gEL7p+Vl0r0%Yj)dg+k>h6uY&j0$JInYun|7gud!7`8Hb5sF<0^k1(>8YGdUhm%2S{*O_B5MyOOQ#F#KI"
+    ";aM_)H5F45E|<A-Ag9R3whJw<W)pwVQ#j6y5c<*vZV}sUg)-L`F+B`pUyp{Bk<2}UNHDQfDTu;FM#Ca(Q=6q5u7ey7KpJ_-TSBN~"
+    "RqNLbN@3gzqawPBtkBIBD;y+;tsWnMES=x$_MM!j`3yw_^?hlY!-^oUkJ7LOotA%~C%555jil@UetIxbFe+KoFQZ}2Gckh03Nghp"
+    "95R|vL!^q>hTB#-aV|qagYvp10QF)^F@Z5tYD%ypao-s?%3Byu49hf~)j;wEOcuCAm5It2a!ERKpcPaNO!wPP29%6sWPZnf=x%!F"
+    "9R`bbF5SqbZc~C)%-jVGsB(#ls9as>#M}zZK$286G74Il_;@tvg1Hd;U1b2<v$uSQ;Ib9;*$rePm9aGSB5;wK>>{#|=FkflQU)AX"
+    "h}p$pkXd?&+zsBS2sU07ojof$xIt;tL1X`tPPGu=VKO^4YaFaH-%cnCEzn)APsMq6HJr;NiXs63S+I~l?E-qT=sO(Gf)X&BFt>%A"
+    "h_Ki(E7~L+QQm2S*zu&{3g9E(v8u&pZYy_0giKWhp1~AO#))hnQc-pCBGh6;+EM_apq(JC8jhlw<F*Vw4HLaO?fgg@i`ZWuLDxPJ"
+    "a(A!I9EL@l#BGjPOx9K6bfML$naYC1uw%IC7G-WnAX;p@r(HX~oPzeGhl+v@vZC+@H3Ac54V)yd(dA;hP}3Oy&e7g{2x)zI{q(wu"
+    "dw5BY?Y@y-1t0t8cGoTz*Ux9Qy&L)c(6nv)5A}LP){4C^yBXR>Hi61gg|PItxxn3?I~-C(n2!z%#b#1^_T0hph@)`Wy}DkvKL)Em"
+    "gYN6%#CsHGOQ9VewuLxX9O<q(k3-xe)CqMtupYTK>4nJEXU3Z~67P$ZyE1MMfk(KsBS&^-yFd^l;19Yq5+)&$0ln=!wrww3rmP-J"
+    "9LoYpj#A39SZ(Sx%Uo6#9CZ{B30PL<0JPneLCi|W)E}{Vxtqiw%pFHb%lB)lqS#PUn0hX7)W$R>g*`lIgGt)6lvl*H0bFUjJ>+Vw"
+    "Ztv*|=?{_P0Mk(nJ0Z^2>7LHYC7WQa=~+cDnVeo(%jQMGW5XJNo_qOboK00P`+#w$F+F_w0}#YgsC5!b!McvNEO$-D4uo3TiEA%q"
+    "ZDRMPOrWgYy>>Lv$Em?vmfF^Q{V<$N9NRGit;$Zt`?%u7BOSM;fHQ1G2kc!ze+=}Z$ly>d!iujR*V-GUgmip!x82T_zM~pt29;!k"
+    "?kaQ8>W@|D*ut^$i_lPEt+J_I!_ZD*cO`xp)=$HW?}ta0M%(Q2_=@RUuYK$8BAFbWU)mhB>ph==YQAni0pGWc-!eTofBm_5zWyF8"
+    "PW0A~+zzw)-1g?tcRpg+=X_m?+O69wUxe-tp&U8uTe}z45LML~w0sc7z9lJ`zF{20QPS%kdyAOBFr51Dylfl2k7wN9z&IS#2^L9A"
+    "d)q77vDUFsOa^}M^6+webY<vbr}k;6O>G$xmlHCIvSoqn9*s>U+!2`C6of13;axFk3lYcG)Eu<z7C)YyQva$LuE-^0eX80-i&cll"
+    "2Jl@AS#cqt&3mSZ6frqwCju9Vbj0-;>d7(nu6i16F0Vx*0<F?Aec=SNv`LS<o#-TMB=;5tSaWSW4Nth1UAXJp`)EiKDlB^Wt|M&Z"
+    "U47|^&ID|$tJZ<`W=as_PPAHmT(3F14!=gcqy8vdzhP32Y&YlyuRVhU#d?Rbbg;kE@x6J^4a$@Sv~_fE*Rh8(FNSoS9WVkd!Y#DL"
+    "Balz$GlOVT(_+pB9l&O*`*S_cMl4hkOV8xPWwW1WZ0|TW*9+V_RH>i?K)z&vNO~m+u;IC=224iIvbjCPS_Nl9I_u>!0xWSTBk1*5"
+    "y1<J&5#T)5wpQw0CAM<=26yP*;-bjq#WDkX53H^&6ECu)++W&Um`jj%Ry!94QV3O{h8sMI7KGPAo<nn+b!~-gC&yAI4ju|mcA6xo"
+    "Ry>SF!Dt5!vt?_CuSRTHf@p<n3YDx{tpV_IuTxch*$n?RIVCRLcc!=m1U!u^`wl}F7hDsK*%{t6`Pot*I^R0GcrV;_-0ScibrDOK"
+    "XX4%4_rkm2U&8eRwS$@LRK*Py@@H&+^Y&94m(2ZMaar^x9_f=shR1bjO;_^N;L)4xvW23SjKKc6bc~v+bIR1UNye&Wpm2n`sz$cp"
+    "afHQ)*SISaJQ!tK3H0Y7tw*s9!nl|^LYULHtZZMb?_Y3W_I7qVh`SXonM#KdqGO-6F2D!}NOH-2BVjIy2G=kS_|9U90vhpA1ggg7"
+    "Bu?3J+o7&)s@4G68j^L-cw@9Qcvw;eJ0=+LBC{iRyiY?}xQj?J!~Yppt5H+JWwF?Zs_*UUn$fao)kHg1V|M!9!ts>nmBHj3?Pwkl"
+    "H|#G}rDe3r&_F4H^L?Tw-8d6KW^5^$UQFf<-+uG8H~3r8GVI9KLMdTsGY|^uBH8>A+~4fA^M$>atwtBoATxzt;vu~QuAg*w!0YoH"
+    "+P6UZZuUvz_@Z&#=^c#2-q04e!-H|55SpXVnvW61rR}#DM+}X1N0>$Cq^U(7_aSH8j#x#<BWd9*9-wUTxV$JXGsm9W5WCu1;SWbW"
+    "UF(B(cY1_Qxe=|B9>?xtYND6{(7M#vKa@>KB*T)mqUPio@5**g8kb+eCUZyo`|<%O7Hi}(ve>euWAhA_smMWRE9ldR0=EZhZid37"
+    "p$1(XArMrdbaFGb;+`}%0)>FXoW(#w>9e3OWbS%nI_p$mIcQ3hCz8pOR9V#lW`?Xl|91vD+;l7%w<17dXmOKy7H{><pw%&&h2wt$"
+    "Nf|NdMHf7ZU2@>kD6O<%=*2{#@R7I?im$@;jR{UzIIBgnhcb6(KwJrPzcP@jM4HI?Ms0Ch+gyl&V0N8E7St`?qo_}kEfscsixk@c"
+    "i`Kk^&S+S7tjXH-$y-ma?*?7X3qDqO&0BK2mD6v}5J)R+ehmxzxkX|LVe1x{=W4@<lFI(~@ahHoM#v;Bc?+YMYkcOg>Qrt7Wq?@;"
+    "-;t<boi!v%59JnWYeCwd=Vqf1wTOmNBa_s@tgCPhT?csmlJb%+9DlouTNO^HEkzK)FeF+nxOsLijUsrwv%VSGm1b#%kbKs7{^#^p"
+    "PZ(2TBa`)s4EFLCFL8^^G+cH%u35pczf9f;cRJTNS^?w|iFgBf5V0LQYdm?<*>9%`b^CO#Oy{UKDu?V2m>oA$r?O5a(R^dv2Gcv>"
+    "@_q2+b*Juy*B#jP-h1KeKM3UzExK>)ypaXDbQU<@=*nVw{yuo(yKwCX@Y*xse}b?5gIB-VJ~@~z-7tEUe+r!C@0j~6e9dC3G0!fX"
+    "J)^}3M+vqD#1>nbC)nV#TE`arv*bED^!jO2ZCuivBn$3B(Yn6>yC;=-Hw+csSBd=K{&{)T@m}!i=!DjHlN@p`+toP#1#T{b{VhjO"
+    "Q7AK%?y8aJ>E4rbhrDRczKm5>@ZPdYJF}gzVO#aaAEG#06Z_V;?NQHgLo$k8+Vj?^Ulq$2ce2-a$Lps?QJ0O>{Q6OQ3MTxhJE(gD"
+    "@gBOpR@3fEtu|*Nj9qt{sP&^a!K-nYws~)1ZD*-$v-$eyF`d}#BE~nvox`g~TD|;j^mj7bl$G-Cfz75kHaWbOv?o`9>7lEg0)*{e"
+    "x`b7AFdmIo-Z#HlZ*HrpeHDKk+P%x)I(-P@34c%iuFjEv2Oo!gVoz#KDPh7^Ky3>R4yNea@LlnG0y34Y#LCHrg)^9a4!-db<38in"
+    "AA+^Fvh_{)$FR%i7x$INwoWhh*yecMQBBf%03Lc49suS^%1N&jePIuR`=L4Mei(wDqk~lxEv`7dcDApe$}#hBtfyviC12;aL+|sD"
+    "O|41zH2gDoKfG#saNk5^da7q|9L?=qN*0;-_ILDmv_hQ0(cr-Ky1`0r{|W4MrfFqvjY`Z2)~;xo5-p|gbXHo}jRX{@53Z;p+Xph?"
+    "z4B%9!cSlo0W%?-1CN^r-2L-)yrRuwDufmm?}10i%RhyRTj?d?0nUW5IJIgDuoD}JQ!D7nCq6<SxZlvpN#=xjxaF97Z$n~8<d+WP"
+    "MjoHOSP}n;o9V5O8`yE8DjI{6MbDBpvSWj1G2O#~RfPqz|JSqR{9i%7K%lg>K8Pr$_SEe;{E?rMuRjGX!km8E>UbD>GwxxjK<0*5"
+    "K<oT3$y5IuYWyAc&9T@wbzXRxJoal?6B?v@CE}C_teEX|T}6NR4SM^n2Ca*@3slRiT0sfjoAo7bGb+!qbaW6p(OdJq*veK>B)Rj-"
+    "FX-J*8dE@Zy2WxMlDc4v?Uf|6_~-ry`OeqiCfwIDTKlj33M{0p!=-7tv7<xH8=}wuCAs<Q&|tf+?EIT5*NkIJr7~?yaYLEVIjL}s"
+    "B3}Z%^+HTfIFJ2+eD51@GqoI(>}Btz>OH(&d-YbGi)VgDKJz!Qms))8z_=wb??o08w2<rK;JTK?<ms=FM_+(|M;_aIU~(gzZ@@x8"
+    "FsP+=3Okl-wsjLk?Vx8~AiAlUwMHi3@}=L9&;1nUSB{%hUc(jz6aCX{eTpZ0Lg3m-FmdYEfb?GYEqVDobTwNgea`7l+TdjwX?!=M"
+    "3beR~T3R$5E7fzvH_Rx~Uv#qM6VO)XzGG?~EII9VTMY!J6aR%@k@vp>r^4l(VEC#sGM6fTCC>*|7~_@sBW+zkr}+8H<iS^9(Xxm5"
+    "4j2V3QZ83KO1DZ0#J*(?M6bOmY`dZnkyMW2E)g{BZI&wo=XFJM{zdZOZ(*Dwvv2en5&`y*=_Q(rC2#5-=&(vfI<(mkm!ifY@9K!<"
+    "t5|_}?nK>AaHl4gXU^H)++*j-GdCJG+85ga37R~BQs+{<Tv}ipV06^dKsWP&I|%hRf``^XVUQ{d)`r$rJ$H#1P?O9F9?i@qyXPfx"
+    "(+3SYZpOAgOtd;)Y=VYVHtp7x!kCt!%3{O@b%@v2ZIK8rZ0-U-IsXgt;)jfk=%(>SZ8tz`o}Mznw2?W*fTtO(Lue{Bu-Rd0MmVUw"
+    ")~&bD$3ARGo*xuRMvrKV^+7KTp^Dc*)saT!u+_1JG*1)4DA%i*J@9k#{A~sn1;A!m(mZ!8V)h-x=E|IDa)@GPNMfAp-V8$q(-lF4"
+    "3qlTp@|jQ5FWzY+9&lQ@Tr7jx0ds7$l;h@g|4p4)XGc><>c(}$qS%a+fsSVM*gMyYdVM{dtZjVZAIT$k8d(HbXJ^=nN}NX$dA*RO"
+    "Sccr>RhbgaO`)=56Bpc)fdlX)3aF>UnVTYssoS&gfT&3uVa_>3Zm}8rGLfjhb`utDWtbG(BOFJ_<4l>r;ZnW)QTnA%8oq~?bzj}c"
+    "G)<wS+ac?~2p<vZswr>^9iTK}fBKvB1CJWQ8E!b2%ocSiLbAzYtma3XZtGjWrcXYl?_L|NafA9ngqwWE^^tfZE3lZjBPYi81iy2s"
+    "z_Hm@0=joSPG9<=L3!F4YFaxrk%<U-*lYLfgDv+re?@QodqZg*<!_8OOks(+P2=KfqHvr?&)!FWb%%k7TcI+VaZwsE#gx&=Y{n9T"
+    "X+)PzN4OU57Uc5U{=j+ifg269DpiEIjk1F942#UP-hUUpQ)_p`TH_(u^ke*^kI;|ZZvY&V2w9)_5q;%p;{>b7jj+Hp2G(!BPVWD2"
+    "Q1Bqoc|5i$dFXNa<Ts$jDyARMb+ek1hi{~JKMG^db6DPYX%>g{{8RMFAHcSyo7m9|>&mR=)|Y-kp8f~e#TM5z?Xezx?w`n)ehhKm"
+    "4v4vdqs&Z{OYXjf-t=LkP9<FSC8EBt%$vVXpSj(rW3-$vcp<*$BlMyB4A<RV%>euK&**oaG<u#2mU-D?82jtRjc^Hl=P~-klMwk9"
+    "Hoy5CIsZ5WdCN>~q^w{41JP%rfTS`_qZSdL|7UXZi!d{l9%F5dPK2aFu{85u2r_P4_|Ctk4}2901DlMP&wrmj`fbQ<5XT5J^O+mz"
+    "vyZ|8Qid+P_~rjYp8r0)@D>+gIi}zKzvMss0D{0YIcP$|ZVLg;pFBlxeG<aLvbC)S_@$@l_x>l80$VmjKlw3v=5L@CF^V64iQM`e"
+    "1WFh*H(&lo^1UBJU<qJzj_CcrBzL|54bvo=c75SPDloeHJM>d8LfuG4^zVOj9tzV50wgJN6NP^A-|4sh1sclF>2u$t&wf~sA@OqP"
+    "*vR*NWmu2BNWS+`0|lJPE~;z8di3k`p>G-3s<jK7tYqY#C&-=OgrelEF(qbhGH>4g_vE?9pxknN+@k{Budnj-h0-$i&99JOJr8we"
+    "C)^kpQCrzP)OOelUm*|v1RgTi=T{5`EQTYFctRiiDtZ5TXn4DzM{<nYL~Q2Xo%#|lLlYTub6!WVkh&f;HD4HhtYS3LD?q;W&*Y)s"
+    "Kt+HfgPftn_W7N^CQrTsEfb`=lO`te|G(Yug?^Y=f{`a~qtE>ox}KxqhbWw2%x?Y}`O^ChtJTWKF4`R<QL?Uuy@!8BUeG_TxCB8<"
+    "8MKw@@U45MU@VdALOV3ipC|Wxzz|gw&4fs(7W$_?Xea~g`yW8q?&)-IJ$O5P_7($kr>Qu%tju}-BlMM94NFIj)uA+*g=?kZii#N1"
+    "o9>_=yG=^~*4irxpv!UWvM=9Be{`EcslLjr<5bubhP&olFWo}lf4gBt%X1eVQZHFg+;d?|T&95_;6k<WXC9!h+-~#|B^zlz_;LFA"
+    "I}C@`epjQj`L#c#U%$f;7V;uT%i@>+l>X=rEh&WOPHI>``~rRCF2e?b>wL-xu%CX2KJcKys<W-}619{w5}8x@0<*unl|J@8BWvkx"
+    "DYQL??TM}HhaUY4a{qTBU|M`X@fYO5@4^aUSC8oZ-zMLF6xyZ<-Isqs9)20BSt=K<?6jI#2TV(Ji*`>4pKJa2*yB)Y6^`8Hs|8Rp"
+    "1D=OTro*9&{kwlop88w8K(WL@NuoGtdGQdCQQk%V6q|AiWho!{GWp!|ux{K|Dru<8DN>G-yxV7yMYEzF*uudb`Kd?9BR|&WDm>uj"
+    "+PQ=_s(!5DpJGR#sikd2$0~N$x9Itsj3cFx<HZFv-h+HsU&w##Hu|w!jmVvW)S48w&$8H0u&$$HJ9sX!FT8WWKJg9u%t!RJs*cW-"
+    "O$D|RJ$WYvFaDJL`CSG{wK(8#b(ca>TJ{3&?8pezp%gT$9PV3wW{C;6_ICOs7>4mdbtEWjvlifR&6E}TcIcU_szj;m6t4Z$E9CQ^"
+    "H53DBYeBNq>Stzb31!nS{DMCG14EFs)w*DURE0gj?s|!S@dt+Ml}1F&OglAJPEE}({gVFElLq!q;lftp(Bm(VFZ?ysv=HSBKsv_k"
+    "qLWV9_e~Nku*TZCsN+ESD#AU3#Z1fwLy5L@xLH2MI+n9y<cpD%1}8GzG4Z^-_Clw_se-<5x1-ZIq4rUljjkVMHED18#3sky0)6hJ"
+    "n8)VGUT-tCGVc~gc85of?d<x(FUUjBLLrH!p`Ft4a$XK+eP;G4b%>LD(`KtgQE3Gv2|#pqkLiNKahb=#bv@-OGo#x?6%9zkOieUU"
+    "Zd)SOP=d3z;b;??Kexsj%mmU3Qxg{p1+!=VEB*8TXuJ)ZyT-F-=N<dsTn@3LuzgtJ&CNY|`y$EP?)Kr=zU}I@?Ve%r>fbKE#;PdT"
+    "^SPJl?SE@rACHgcY#eR`&3LQX>qw2S`^|_|f$V$)o@s_?%rwtNrsQlcZI;sm<dS8=$(!VH7K0wOnsCSQrl2R=T`@o1jNfxK?#6h~"
+    "j<-YK4fhmuP-K_S+jXqm(Hq{gZS5PM?$_q;e(hHF+}{~XV<c0#5&VI*f&K^{cojP&x6(8FKLp>Ko2zqgGWtQD@FevYw0Xk7k}*Sk"
+    "t6z?H7G5*F?$Z62?L>WdqqBF`>^&*Ci+oWW+m!QkUO;<pAbVXFOV?@FcwgD0hY!=im2oQ+^~Bn4>X@|?^}6n~yIHq;Rt(mtUE`I!"
+    "ZA^=E*T(MKG9dCcUDFY*I6Sc}O6=u&5sZ6z7oLalQntM(rg3|Fz9<G(yZzdvhkI;&4tulw7URKB(a(I?SaDtROo#IdF|UMXo<br|"
+    "E-ZVcK2tO7Gf?(B`NHD8(A>|R&hEwl;h~FpJqz>1>+V=*!<PCW)OqjSi#)>8b1vachd}IeDp|h|`YOK=bNZ#7b7s08Xtg#jC3B|P"
+    "k1J2kkwz?-jSle!alqW#Fs!sskW|Qe7)BZfnBrhjXP3rZnAdxflMolDfBz)9sO|Gr3IoMEI;TqAHx{a-oX*^+!$Gz-k}-DO2w0hn"
+    "FYL;)=C{})cJ33#q3I{qz{E}xDHm$zuiaErQ-xYOyp58+ameZW)U9<Em7EI@EA6rz7<T6N<1OM@e+(~`t=zKI$uY-Q>^ovJCFrYF"
+    "5x;9i>GW5$yU826$9Ag$+04$3ERgsy7@XU)+jTRfas${k67lJ?OV_OA3cfa@>WDuu*NxXkYwaTkt&mR1W>hS+xmt+|<YVO(_7%I&"
+    "4YJ<AwvB^njeDjll&49^a80pSpk8;q;`w$O%XL7#URr?6--fmAhlV3lrTr_IGkAb{sDB8Lz0z%B1oX4Aeoqp;sh}E`UgVSA1~7B-"
+    "{{Z_Ftk("
+)
+
+
+def _decode_japan_outlines() -> list[list[tuple[float, float]]]:
+    """埋め込み海岸線データを [(経度, 緯度), ...] の島ごとの輪郭に戻す。"""
+    import base64
+    import zlib
+
+    data = zlib.decompress(base64.b85decode(_JAPAN_MAP_B85))
+    pos = 0
+
+    def varint() -> int:
+        nonlocal pos
+        value = shift = 0
+        while True:
+            byte = data[pos]
+            pos += 1
+            value |= (byte & 0x7F) << shift
+            if not byte & 0x80:
+                return value
+            shift += 7
+
+    def delta() -> int:  # zigzag 復号
+        value = varint()
+        return (value >> 1) ^ -(value & 1)
+
+    outlines = []
+    for _ in range(varint()):
+        x = y = 0
+        outline = []
+        for _ in range(varint()):
+            x += delta()
+            y += delta()
+            outline.append((x / 500, y / 500))
+        outlines.append(outline)
+    return outlines
+
+
+_JAPAN_OUTLINES = _decode_japan_outlines()
+
+# 都道府県コード → 代表点（緯度, 経度）。おおよその県の中心。
+PREF_CENTROIDS = {
+    "01": (43.4, 142.5), "02": (40.8, 140.7), "03": (39.7, 141.4),
+    "04": (38.3, 140.9), "05": (39.7, 140.4), "06": (38.4, 140.2),
+    "07": (37.4, 140.3), "08": (36.3, 140.4), "09": (36.7, 139.9),
+    "10": (36.6, 138.9), "11": (36.0, 139.4), "12": (35.6, 140.3),
+    "13": (35.7, 139.7), "14": (35.4, 139.2), "15": (37.5, 138.9),
+    "16": (36.7, 137.2), "17": (36.9, 136.7), "18": (35.9, 136.2),
+    "19": (35.7, 138.6), "20": (36.3, 138.2), "21": (35.7, 137.0),
+    "22": (34.95, 138.35), "23": (35.1, 137.1), "24": (34.6, 136.5),
+    "25": (35.2, 136.1), "26": (35.3, 135.6), "27": (34.6, 135.5),
+    "28": (34.9, 134.9), "29": (34.3, 135.9), "30": (33.9, 135.4),
+    "31": (35.4, 134.0), "32": (35.1, 132.7), "33": (34.9, 133.8),
+    "34": (34.6, 132.7), "35": (34.2, 131.6), "36": (33.9, 134.4),
+    "37": (34.2, 134.0), "38": (33.8, 133.0), "39": (33.5, 133.5),
+    "40": (33.6, 130.6), "41": (33.3, 130.2), "42": (32.9, 129.9),
+    "43": (32.7, 130.7), "44": (33.2, 131.4), "45": (32.2, 131.3),
+    "46": (31.6, 130.6), "47": (26.5, 127.9),
+}
+
+# 県の広がりの目安（緯度・経度の半幅）。地域バッジのずらし幅に使う。
+_PREF_HALF_SPAN = {
+    "01": (1.55, 2.1), "02": (0.5, 0.8), "03": (0.72, 0.62),
+    "07": (0.62, 0.72), "12": (0.55, 0.42), "15": (0.62, 0.92),
+    "20": (0.78, 0.62), "21": (0.62, 0.58), "22": (0.34, 0.72),
+    "28": (0.62, 0.52), "34": (0.42, 0.72), "35": (0.42, 0.72),
+    "38": (0.42, 0.72), "39": (0.42, 0.72), "43": (0.52, 0.62),
+    "45": (0.72, 0.42), "46": (0.78, 0.68), "47": (0.5, 0.85),
+}
+_DEFAULT_HALF_SPAN = (0.42, 0.5)
+
+# 方角で表せない地域名の代表点（緯度, 経度）
+_AREA_POINTS = {
+    "伊豆諸島": (34.45, 139.35), "小笠原": (27.1, 142.2),
+    "東京地方": (35.72, 139.62), "多摩": (35.68, 139.35),
+    "伊豆": (34.88, 138.95), "能登": (37.28, 137.0),
+    "加賀": (36.38, 136.55), "越前": (36.02, 136.25),
+    "若狭": (35.55, 135.75), "丹後": (35.62, 135.2),
+    "但馬": (35.45, 134.8), "播磨": (34.85, 134.75),
+    "淡路島": (34.42, 134.85), "紀北": (34.25, 135.35),
+    "紀中": (33.95, 135.35), "紀南": (33.65, 135.55),
+    "隠岐": (36.18, 133.27), "対馬": (34.42, 129.3),
+    "壱岐": (33.73, 129.7), "五島": (32.68, 128.85),
+    "奄美": (28.32, 129.4), "種子島": (30.6, 130.98),
+    "屋久島": (30.33, 130.53), "宮古島": (24.78, 125.33),
+    "石垣島": (24.38, 124.23), "与那国島": (24.45, 122.98),
+    "渡島": (41.98, 140.55), "檜山": (42.05, 140.05),
+    "後志": (42.85, 140.55), "石狩": (43.15, 141.55),
+    "空知": (43.55, 141.95), "上川": (43.85, 142.45),
+    "留萌": (43.95, 141.75), "宗谷": (45.05, 142.05),
+    "オホーツク": (44.05, 143.55), "網走": (44.05, 143.55),
+    "胆振": (42.55, 141.55), "日高": (42.35, 142.55),
+    "十勝": (42.85, 143.15), "釧路": (43.05, 144.35),
+    "根室": (43.45, 145.35),
+}
+
+# 震度バッジの色（順位 1〜9 = 震度1〜7）。記事写真の配色に合わせる:
+# 1=白、2=水色、3=青、4=白地（生成り）、5-=黄色、5+=オレンジ。
+_BADGE_STYLES = {
+    1: ((245, 245, 245), (20, 20, 20)),
+    2: ((125, 205, 240), (20, 20, 20)),
+    3: ((35, 105, 220), (255, 255, 255)),
+    4: ((255, 243, 205), (20, 20, 20)),
+    5: ((255, 225, 0), (20, 20, 20)),
+    6: ((255, 145, 0), (20, 20, 20)),
+    7: ((255, 90, 40), (255, 255, 255)),
+    8: ((225, 35, 35), (255, 255, 255)),
+    9: ((150, 20, 90), (255, 255, 255)),
+}
+
+
+def _badge_style(value: str):
+    return _BADGE_STYLES.get(intensity_rank(value),
+                             ((120, 130, 140), (255, 255, 255)))
+
+
+def _area_latlon(pref_code: str, name: str) -> tuple[float, float]:
+    """地域名 → 代表点。県中心から方角・地名でずらす近似。"""
+    for key, point in _AREA_POINTS.items():
+        if key in name:
+            return point
+    lat, lon = PREF_CENTROIDS.get(pref_code, (37.0, 138.0))
+    half_lat, half_lon = _PREF_HALF_SPAN.get(pref_code,
+                                             _DEFAULT_HALF_SPAN)
+    # 長い方角表記を先に見る（北東部→北東→北 の順で誤判定しない）
+    for word, (dy, dx) in (("北東", (0.62, 0.62)), ("北西", (0.62, -0.62)),
+                           ("南東", (-0.62, 0.62)), ("南西", (-0.62, -0.62)),
+                           ("北部", (0.72, 0.0)), ("南部", (-0.72, 0.0)),
+                           ("東部", (0.0, 0.72)), ("西部", (0.0, -0.72)),
+                           ("中部", (0.0, 0.0)), ("中央", (0.0, 0.0)),
+                           ("北", (0.62, 0.0)), ("南", (-0.62, 0.0)),
+                           ("東", (0.0, 0.62)), ("西", (0.0, -0.62))):
+        if word in name:
+            lat += dy * half_lat
+            lon += dx * half_lon
+            break
+    # 同じ県・同じ方角の地域が重ならないよう、名前から決まる小さな
+    # ずれを足す（毎回同じ位置になる）。
+    import hashlib
+    digest = hashlib.md5(name.encode("utf-8")).digest()
+    lat += (digest[0] / 255 - 0.5) * half_lat * 0.45
+    lon += (digest[1] / 255 - 0.5) * half_lon * 0.45
+    return lat, lon
+
+
+def _quake_viewport(points: list[tuple[float, float]],
+                    epicenter: tuple[float, float] | None):
+    """地図の表示範囲 (lat_min, lat_max, lon_min, lon_max)。
+
+    バッジと震源が収まる範囲を、震源寄りに寄せて切り取る。全国表示に
+    ならないよう、最小範囲でも震源周辺の拡大表示にする。
+    """
+    pts = list(points)
+    if epicenter:
+        pts.append(epicenter)
+    if not pts:
+        pts = [(37.0, 138.0)]
+    lats = [p[0] for p in pts]
+    lons = [p[1] for p in pts]
+    # 地図 240x200。経度1度は緯度1度より短いので、縦横比を合わせる
+    lon_per_lat = (WIDTH / _MAP_H) / 0.82
+    lat_span = max(3.4,
+                   (max(lats) - min(lats)) * 1.18 + 0.55,
+                   ((max(lons) - min(lons)) / lon_per_lat) * 1.18 + 0.4)
+    lat_span = min(lat_span, 17.0)
+    lon_span = lat_span * lon_per_lat
+    center_lat = (max(lats) + min(lats)) / 2
+    center_lon = (max(lons) + min(lons)) / 2
+    if epicenter:  # 震源を画面中心寄りに（写真でも震源はほぼ中央）
+        center_lat = center_lat * 0.55 + epicenter[0] * 0.45
+        center_lon = center_lon * 0.55 + epicenter[1] * 0.45
+    return (center_lat - lat_span / 2, center_lat + lat_span / 2,
+            center_lon - lon_span / 2, center_lon + lon_span / 2)
+
+
+def _project(lat: float, lon: float, view) -> tuple[float, float]:
+    lat_min, lat_max, lon_min, lon_max = view
+    return ((lon - lon_min) / (lon_max - lon_min) * WIDTH,
+            (lat_max - lat) / (lat_max - lat_min) * _MAP_H)
+
+
+def _place_badges(desired: list[tuple[float, float]],
+                  size: int = 18,
+                  obstacles: list[tuple[float, float]] | None = None,
+                  ) -> list[tuple[float, float]]:
+    """バッジ同士が重ならない位置へ少しずらす（強い順に確定させる）。
+
+    obstacles（震源×印など）とも重ならないようにする。
+    """
+    placed: list[tuple[float, float]] = list(obstacles or [])
+    half = size / 2 + 1
+    for x, y in desired:
+        x = min(max(x, half), WIDTH - half)
+        y = min(max(y, half), _MAP_H - half)
+        best = (x, y)
+        if any(abs(x - px) < size + 1 and abs(y - py) < size + 1
+               for px, py in placed):
+            # 螺旋状に空きを探し、元の位置に最も近い所へ置く
+            candidates = []
+            for ring in range(1, 7):
+                step = ring * (size + 1)
+                for dx in range(-step, step + 1, size + 1):
+                    for dy in (-step, step):
+                        candidates.append((x + dx, y + dy))
+                for dy in range(-step + size + 1, step, size + 1):
+                    for dx in (-step, step):
+                        candidates.append((x + dx, y + dy))
+            free = [(cx, cy) for cx, cy in candidates
+                    if half <= cx <= WIDTH - half
+                    and half <= cy <= _MAP_H - half
+                    and all(abs(cx - px) >= size + 1
+                            or abs(cy - py) >= size + 1
+                            for px, py in placed)]
+            if free:
+                best = min(free, key=lambda c: (c[0] - x) ** 2
+                           + (c[1] - y) ** 2)
+        placed.append(best)
+    return placed[len(obstacles or []):]
+
+
+def _ink_mask(font, text: str):
+    """文字のインク（実際に塗られる部分）のマスクとその範囲。
+
+    draw.text の原点はアセンダ基準で、数字のインクはその下側に寄る。
+    送り幅と font.size で中央に置くと数字が下（と横）にずれるため、
+    バッジ内ではインク範囲そのものを中央に合わせる。
+    """
+    core = font.getmask(text)
+    mask = Image.new("L", core.size)
+    mask.putdata(list(core))
+    return mask, mask.getbbox()
+
+
+def _draw_centered_ink(draw, cx: float, cy: float, text: str, font,
+                       fill):
+    """インク範囲の中心が (cx, cy) に来るよう文字を描く。"""
+    mask, ink = _ink_mask(font, text)
+    if ink is None:
+        return
+    x = round(cx - (ink[0] + ink[2]) / 2)
+    y = round(cy - (ink[1] + ink[3]) / 2)
+    draw.bitmap((x, y), mask, fill=fill)
+
+
+def _square_badge(draw, cx: float, cy: float, value: str, size: int = 18):
+    fill, text_color = _badge_style(value)
+    half = size / 2
+    draw.rounded_rectangle([cx - half, cy - half, cx + half, cy + half],
+                           radius=3, fill=fill,
+                           outline=(235, 240, 245), width=1)
+    text = value.strip()  # 地図上は "5-" 等の短い表記（写真と同じ）
+    font = _font(11 if len(text) > 1 else 13)
+    _draw_centered_ink(draw, cx, cy, text, font, text_color)
+
+
+_OUTLINE_BBOXES = [
+    (min(lon for lon, _ in o), min(lat for _, lat in o),
+     max(lon for lon, _ in o), max(lat for _, lat in o))
+    for o in _JAPAN_OUTLINES
+]
+
+
+def _map_base(view) -> Image.Image:
+    """海＋陸地の地図部分（240x200）。4倍で描いて縮小し、海岸線を
+    アンチエイリアスで滑らかにする（記事写真の見え方に寄せる）。"""
+    ss = 4
+    # 海（上がやや明るい青のグラデーション）
+    grad = Image.new("RGB", (1, _MAP_H))
+    for y in range(_MAP_H):
+        t = y / _MAP_H
+        grad.putpixel((0, y), (int(22 - 9 * t), int(58 - 21 * t),
+                               int(122 - 36 * t)))
+    img = grad.resize((WIDTH * ss, _MAP_H * ss), Image.BILINEAR)
+    d = ImageDraw.Draw(img)
+    lat_min, lat_max, lon_min, lon_max = view
+    for outline, (o_lon_min, o_lat_min, o_lon_max, o_lat_max) in zip(
+            _JAPAN_OUTLINES, _OUTLINE_BBOXES):
+        if (o_lon_max < lon_min or o_lon_min > lon_max
+                or o_lat_max < lat_min or o_lat_min > lat_max):
+            continue
+        points = [(x * ss, y * ss) for x, y in
+                  (_project(lat, lon, view) for lon, lat in outline)]
+        d.polygon(points, fill=(133, 141, 147))
+        d.line(points + points[:1], fill=(208, 216, 220), width=3,
+               joint="curve")
+    return img.resize((WIDTH, _MAP_H), Image.LANCZOS)
+
+
+def render_quake_map(quake: Earthquake | None,
+                     alert: bool = False) -> Image.Image:
+    """震度分布図ページ（震源周辺の拡大地図＋下部情報パネル）。"""
+    img = Image.new("RGB", (WIDTH, HEIGHT), (5, 8, 14))
+    d = ImageDraw.Draw(img)
+
+    if quake is None:
+        view = _quake_viewport([(43.0, 142.0), (31.0, 130.5)], None)
+        img.paste(_map_base(view), (0, 0))
+        d = ImageDraw.Draw(img)
+        _center(d, 84, "地震情報を取得できません", _font(15))
+        _quake_map_panel(d, None)
+        return img
+
+    epicenter = None
+    if quake.latitude is not None and quake.longitude is not None:
+        epicenter = (quake.latitude, quake.longitude)
+
+    # バッジ: 地域単位があればそれを、無ければ都道府県単位を使う
+    badges: list[tuple[float, float, str]] = []
+    if quake.areas:
+        for area in quake.areas:
+            lat, lon = _area_latlon(area.pref_code, area.name)
+            badges.append((lat, lon, area.max_intensity))
+    else:
+        for p in quake.prefs:
+            centroid = PREF_CENTROIDS.get(p.code)
+            if centroid:
+                badges.append((centroid[0], centroid[1], p.max_intensity))
+    # 強い順（配置の優先順位。弱いものがずれても強いものは定位置に）
+    badges.sort(key=lambda b: -intensity_rank(b[2]))
+
+    view = _quake_viewport([(lat, lon) for lat, lon, _ in badges],
+                           epicenter)
+    img.paste(_map_base(view), (0, 0))
+    d = ImageDraw.Draw(img)
+    # バッジ（重ならないよう配置してから描く。弱い順に描き強いものを上に）
+    desired = [_project(lat, lon, view) for lat, lon, _ in badges]
+    obstacles = ([_project(epicenter[0], epicenter[1], view)]
+                 if epicenter else [])
+    positions = _place_badges(desired, obstacles=obstacles)
+    for (_, _, value), (cx, cy) in reversed(list(zip(badges, positions))):
+        _square_badge(d, cx, cy, value)
+
+    # 震源 ×印（赤、白い縁取り）
+    if epicenter:
+        cx, cy = _project(epicenter[0], epicenter[1], view)
+        cx = min(max(cx, 12), WIDTH - 12)
+        cy = min(max(cy, 12), _MAP_H - 12)
+        s = 9
+        for width, color in ((6, (255, 255, 255)), (3, (235, 30, 30))):
+            d.line([cx - s, cy - s, cx + s, cy + s], fill=color,
+                   width=width)
+            d.line([cx - s, cy + s, cx + s, cy - s], fill=color,
+                   width=width)
+
+    if alert:
+        label = "新しい地震"
+        tw = _text_w(d, label, _font(12))
+        d.rounded_rectangle([8, 8, 16 + tw, 30], radius=4,
+                            fill=(190, 30, 24))
+        d.text((12, 11), label, font=_font(12), fill=(255, 255, 255))
+
+    _quake_map_panel(d, quake)
+    return img
+
+
+def _quake_map_panel(draw, quake: Earthquake | None):
+    """下部パネル: 最大震度バッジ＋震源地名・M・深さ・発生日時。"""
+    draw.rectangle([0, _MAP_H, WIDTH, HEIGHT], fill=(5, 8, 14))
+    if quake is None:
+        fill, text_color = (120, 130, 140), (255, 255, 255)
+        label = "―"
+        hypo = "地震情報なし"
+        detail = ""
+        when = ""
+        source = "出典:気象庁"
+    else:
+        fill, text_color = _badge_style(quake.max_intensity)
+        label = intensity_label(quake.max_intensity)
+        hypo = quake.hypocenter or "震源調査中"
+        parts = []
+        if quake.magnitude:
+            parts.append(f"M{quake.magnitude}")
+        if quake.depth_label:
+            parts.append(f"深さ{quake.depth_label}")
+        detail = "  ".join(parts)
+        if quake.origin_time:
+            # 年を入れると出典と合わせて丸角で左右が切れるため月日だけ
+            when = f"{quake.origin_time:%m/%d %H:%M} 発生"
+        else:
+            when = "発生時刻不明"
+        source = (f"出典:{quake.source}"
+                  .replace("（P2P地震情報経由）", "（P2P経由）"))
+    # 最大震度バッジ（四角、"5強" は数字を大きく）
+    x0, y0, size = 12, _MAP_H + 10, 54
+    draw.rounded_rectangle([x0, y0, x0 + size, y0 + size], radius=6,
+                           fill=fill)
+    if len(label) >= 2 and label[0].isdigit():
+        # "5強": 数字を大きく、接尾辞は小さく。2つのインク範囲を
+        # 合わせた塊としてバッジ中央に置く（下端を揃える）。
+        num_font, suf_font = _font(34), _font(16)
+        num_mask, num_ink = _ink_mask(num_font, label[0])
+        suf_mask, suf_ink = _ink_mask(suf_font, label[1:])
+        gap = 2
+        total_w = (num_ink[2] - num_ink[0]) + gap + (suf_ink[2] - suf_ink[0])
+        total_h = max(num_ink[3] - num_ink[1], suf_ink[3] - suf_ink[1])
+        left = x0 + (size - total_w) / 2
+        bottom = y0 + (size + total_h) / 2
+        draw.bitmap((round(left - num_ink[0]), round(bottom - num_ink[3])),
+                    num_mask, fill=text_color)
+        draw.bitmap((round(left + (num_ink[2] - num_ink[0]) + gap
+                           - suf_ink[0]),
+                     round(bottom - suf_ink[3])),
+                    suf_mask, fill=text_color)
+    else:
+        _draw_centered_ink(draw, x0 + size / 2, y0 + size / 2, label,
+                           _font(36), text_color)
+    # 震源地名・M/深さ・発生日時
+    tx = x0 + size + 10
+    hypo_font = _fit_font(draw, hypo, (23, 21, 19, 17, 15), WIDTH - tx - 10)
+    draw.text((tx, _MAP_H + 10), hypo, font=hypo_font, fill=FG)
+    if detail:
+        draw.text((tx, _MAP_H + 42), detail, font=_font(17), fill=FG)
+    # 最下行は丸角で左右が切れるため、左右32px内側に寄せる
+    draw.text((32, _MAP_H + 70), when, font=_font(13), fill=(215, 222, 232))
+    _right(draw, WIDTH - 32, _MAP_H + 75,
+           source.replace("出典:", ""), _font(8), MUTED)
+
+
 def render_quake(quake: Earthquake | None,
                  recent: list[Earthquake] | None = None,
                  local_pref_code: str = "12",
@@ -444,9 +970,13 @@ def render_quake(quake: Earthquake | None,
     now = now or datetime.now(JST)
     img = Image.new("RGB", (WIDTH, HEIGHT), BG)
     d = ImageDraw.Draw(img)
-    title = "新しい地震" if alert else "地震情報"
+    # 見出しは発表の段階（震度速報→震源に関する情報→震源・震度情報）を
+    # そのまま出す。続報が届くたびに自動で置き換わる。
+    title = "新しい地震" if alert else (
+        (quake.title if quake else "") or "地震情報")
     d.rectangle([0, 0, WIDTH, 44], fill=(150, 40, 32) if alert else (20, 44, 76))
-    _center(d, 6, title, _font(20))
+    _center(d, 6, title,
+            _fit_font(d, title, (20, 18, 16, 14), WIDTH - 32))
     if quake is None:
         _center(d, 110, "地震情報を", _font(18))
         _center(d, 140, "取得できません", _font(18))
@@ -532,8 +1062,12 @@ def render_eew(eew) -> Image.Image:
     serial = f"第{eew.serial}報" if eew.serial else ""
     when = (f"{eew.announced_time:%H:%M:%S}発表"
             if eew.announced_time else "")
-    _center(d, 54, " ".join(x for x in (serial, when) if x),
-            _font(15), (255, 210, 200))
+    # 緊急地震速報の段階では震源も震度も推定であることを明示する
+    stage = "" if eew.is_cancel else "速報・推定"
+    serial_line = " ".join(x for x in (serial, when, stage) if x)
+    _center(d, 54, serial_line,
+            _fit_font(d, serial_line, (15, 14, 13), WIDTH - 32),
+            (255, 210, 200))
     hypo = eew.hypocenter or "震源調査中"
     hypo_size = next((s for s in (24, 22, 20, 18, 16)
                       if _text_w(d, hypo, _font(s)) <= WIDTH - 36), 16)
@@ -581,9 +1115,10 @@ def _center_at(draw, cx: float, y: float, text: str, font, fill=FG):
 def render_pages(fc: Forecast, now: datetime | None = None,
                  quakes: list[Earthquake] | None = None,
                  local_pref_code: str = "12") -> list[Image.Image]:
-    """天気4ページ（+ quakes を渡すと地震ページ）。
+    """天気4ページ（+ quakes を渡すと地震情報＋震度分布地図）。
 
-    今日の降水確率・気温、明日の降水確率、週間の順。
+    今日の降水確率・気温、明日の降水確率、週間、地震情報、
+    震度分布地図の順。
     """
     now = now or datetime.now(JST)
     if fc.is_stale(now):
@@ -597,8 +1132,9 @@ def render_pages(fc: Forecast, now: datetime | None = None,
                  render_forecast_page(fc, "pop", now, tomorrow),
                  render_weekly(fc)]
     if quakes is not None:
-        pages.append(render_quake(quakes[0] if quakes else None,
-                                  recent=quakes,
+        latest = quakes[0] if quakes else None
+        pages.append(render_quake(latest, recent=quakes,
                                   local_pref_code=local_pref_code,
                                   now=now))
+        pages.append(render_quake_map(latest))
     return pages
