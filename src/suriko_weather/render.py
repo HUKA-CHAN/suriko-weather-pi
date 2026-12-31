@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -22,7 +22,12 @@ BLUE = (100, 170, 255)
 FG = (240, 246, 255)
 MUTED = (160, 180, 205)
 ACCENT = (255, 196, 64)
-RAIN = (90, 170, 255)
+RAIN = (96, 176, 255)
+# 天気アイコンの色（Touch Lab のお天気モニター写真に寄せた淡い配色）
+SUN = (249, 172, 60)
+MOON = (238, 232, 170)
+CLOUD = (166, 213, 242)
+SNOW = (235, 245, 255)
 
 _FONT_CANDIDATES = [
     # リポジトリ直下 / カレントに置いたフォント (Pi に fonts-noto-cjk が
@@ -140,54 +145,96 @@ def weather_label(code: str) -> str:
                                      "4": "雪"}.get((code or "")[:1], ""))
 
 
+def _capsule(draw, x0, y0, x1, y1, width, fill):
+    """両端が丸い線分。"""
+    draw.line([x0, y0, x1, y1], fill=fill, width=max(1, round(width)))
+    r = width / 2
+    for x, y in ((x0, y0), (x1, y1)):
+        draw.ellipse([x - r, y - r, x + r, y + r], fill=fill)
+
+
 def _sun(draw, cx, cy, r):
+    """オレンジ寄りの円盤＋円から少し離れた短い丸い光線（記事写真の太陽）。"""
     import math
     for i in range(8):
         a = math.pi / 4 * i
-        draw.line([cx + math.cos(a) * (r + 2), cy + math.sin(a) * (r + 2),
-                   cx + math.cos(a) * (r + max(4, r // 3)),
-                   cy + math.sin(a) * (r + max(4, r // 3))],
-                  fill=ACCENT, width=max(2, r // 6))
-    draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=ACCENT)
+        _capsule(draw,
+                 cx + math.cos(a) * r * 1.42, cy + math.sin(a) * r * 1.42,
+                 cx + math.cos(a) * r * 1.72, cy + math.sin(a) * r * 1.72,
+                 r * 0.24, SUN)
+    draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=SUN)
 
 
-def _moon(draw, cx, cy, r, bg=BG):
-    draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(250, 214, 110))
-    draw.ellipse([cx - r // 3, cy - r - 2, cx + r + 4, cy + r + 2], fill=bg)
+def _moon(draw, cx, cy, r, bg=None):
+    """細い三日月。bg 指定時はその色で、無指定（透過）時は切り抜く。"""
+    draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=MOON)
+    cut = bg if bg is not None else (0, 0, 0, 0)
+    draw.ellipse([cx - r * 0.25, cy - r * 1.08, cx + r * 1.35, cy + r * 0.92],
+                 fill=cut)
 
 
-def _umbrella(draw, cx, cy, r):
-    draw.pieslice([cx - r, cy - r, cx + r, cy + r], 180, 360, fill=RAIN)
-    draw.line([cx, cy - r - 2, cx, cy + r], fill=RAIN, width=3)
-    draw.arc([cx - r // 2, cy + r // 2, cx, cy + r + r // 2], 0, 180,
-             fill=RAIN, width=3)
+def _cloud(draw, cx, cy, r):
+    """水色の雲。丸いこぶ2つ＋平らな底（記事写真の雲）。"""
+    draw.ellipse([cx - r, cy - r * 0.42, cx - r * 0.04, cy + r * 0.54],
+                 fill=CLOUD)
+    draw.ellipse([cx - r * 0.48, cy - r * 0.88, cx + r * 0.76, cy + r * 0.54],
+                 fill=CLOUD)
+    draw.ellipse([cx + r * 0.28, cy - r * 0.3, cx + r, cy + r * 0.54],
+                 fill=CLOUD)
+    draw.rounded_rectangle([cx - r, cy + r * 0.05, cx + r, cy + r * 0.54],
+                           radius=r * 0.2, fill=CLOUD)
 
 
-def _icon(draw, kind: str, cx, cy, r, night: bool = False, panel_bg=None):
+def _rain_drops(draw, cx, cy, r):
+    for dx in (-0.55, 0.0, 0.55):
+        _capsule(draw, cx + dx * r + r * 0.1, cy + r * 0.78,
+                 cx + dx * r - r * 0.08, cy + r * 1.28, r * 0.17, RAIN)
+
+
+def _snowflakes(draw, cx, cy, r):
+    import math
+    for dx in (-0.6, 0.0, 0.6):
+        fx, fy, fr = cx + dx * r, cy + r * 1.02, r * 0.2
+        for i in range(3):
+            a = math.pi / 3 * i
+            _capsule(draw, fx - math.cos(a) * fr, fy - math.sin(a) * fr,
+                     fx + math.cos(a) * fr, fy + math.sin(a) * fr,
+                     max(1.5, r * 0.09), SNOW)
+
+
+def _icon_draw(draw, kind: str, cx, cy, r, night: bool = False):
     """kind: sun / cloud / rain / snow / sun_cloud / cloud_rain"""
     if kind == "sun":
         if night:
-            _moon(draw, cx, cy, r, panel_bg or BG)
+            _moon(draw, cx, cy, r * 0.92)
         else:
-            _sun(draw, cx, cy, r)
+            _sun(draw, cx, cy, r * 0.78)
     elif kind == "sun_cloud":
-        _sun(draw, cx - r // 4, cy - r // 4, r * 3 // 5)
-        _cloud(draw, cx + r // 3, cy + r // 2, r * 3 // 5)
-    elif kind == "rain":
-        _cloud(draw, cx - r // 4, cy - r // 4, r * 3 // 4)
-        _umbrella(draw, cx + r // 2, cy + r // 3, r * 2 // 3)
-    elif kind == "cloud_rain":
-        _cloud(draw, cx, cy - r // 4, r)
-        for dx in (-r // 2, 0, r // 2):
-            draw.line([cx + dx, cy + r // 2, cx + dx - 3, cy + r],
-                      fill=RAIN, width=max(2, r // 6))
+        _sun(draw, cx - r * 0.34, cy - r * 0.34, r * 0.5)
+        _cloud(draw, cx + r * 0.22, cy + r * 0.34, r * 0.78)
+    elif kind in ("rain", "cloud_rain"):
+        _cloud(draw, cx, cy - r * 0.3, r * 0.92)
+        _rain_drops(draw, cx, cy - r * 0.3, r * 0.92)
     elif kind == "snow":
-        _cloud(draw, cx, cy - r // 4, r)
-        for dx in (-r // 2, 0, r // 2):
-            draw.text((cx + dx - 4, cy + r // 3), "*", font=_font(16),
-                      fill=FG)
+        _cloud(draw, cx, cy - r * 0.3, r * 0.92)
+        _snowflakes(draw, cx, cy - r * 0.3, r * 0.92)
     else:
         _cloud(draw, cx, cy, r)
+
+
+def _icon(draw, kind: str, cx, cy, r, night: bool = False, panel_bg=None):
+    """天気アイコン。4倍解像度で描いて縮小し、輪郭を滑らかにする。"""
+    img = getattr(draw, "_image", None)
+    if img is None:
+        _icon_draw(draw, kind, cx, cy, r, night)
+        return
+    ss = 4
+    half = int(r * 1.9) + 2
+    overlay = Image.new("RGBA", (half * 2 * ss, half * 2 * ss), (0, 0, 0, 0))
+    _icon_draw(ImageDraw.Draw(overlay), kind, half * ss, half * ss,
+               r * ss, night)
+    overlay = overlay.resize((half * 2, half * 2), Image.LANCZOS)
+    img.paste(overlay, (int(cx) - half, int(cy) - half), overlay)
 
 
 def draw_weather_icon(draw: ImageDraw.ImageDraw, code: str, cx: int, cy: int,
@@ -205,18 +252,6 @@ def draw_weather_icon(draw: ImageDraw.ImageDraw, code: str, cx: int, cy: int,
         _icon(draw, "cloud_rain", cx, cy, r)
     else:
         _icon(draw, "cloud", cx, cy, r)
-
-
-def _cloud(draw, cx, cy, r):
-    fill = (205, 218, 235)
-    draw.ellipse([cx - r, cy - r * 0.2, cx - r * 0.05, cy + r * 0.6],
-                 fill=fill)
-    draw.ellipse([cx - r * 0.55, cy - r * 0.7, cx + r * 0.45, cy + r * 0.6],
-                 fill=fill)
-    draw.ellipse([cx + r * 0.05, cy - r * 0.3, cx + r, cy + r * 0.6],
-                 fill=fill)
-    draw.rectangle([cx - r + 3, cy + r * 0.15, cx + r - 3, cy + r * 0.6],
-                   fill=fill)
 
 
 def _word_kind(word: str) -> str:
@@ -293,6 +328,50 @@ def _footer(draw, fc: Forecast, temp_point: str, observed: bool = True):
             _fit_font(draw, text, (11, 10, 9), WIDTH - 64), MUTED)
 
 
+def _slot_key(now: datetime) -> datetime:
+    """現在時刻が属する3時間枠の開始時刻（時系列のズレ判定用）。"""
+    start = now.replace(minute=0, second=0, microsecond=0)
+    return start - timedelta(hours=start.hour % 3)
+
+
+def _window_slots(target, now: datetime, step_hours: int, count: int,
+                  available) -> list[datetime]:
+    """時系列パネルに並べる時刻枠の一覧。
+
+    明日以降は暦日の0時から。今日は現在時刻が属する枠から
+    count 枠分（翌日にまたがる）を並べ、過ぎた時間が空白に
+    ならないよう時間の経過とともにズレていく。発表直後などで
+    現在の枠のデータがまだ無く次の枠から始まる場合は、
+    先頭が空白にならないよう次の枠へ寄せる。
+    """
+    if target != now.date():
+        start = datetime(target.year, target.month, target.day,
+                         tzinfo=now.tzinfo or JST)
+    else:
+        start = now.replace(minute=0, second=0, microsecond=0)
+        start -= timedelta(hours=start.hour % step_hours)
+        available = set(available)
+        if available and start not in available:
+            future = [t for t in sorted(available)
+                      if start < t <= start + timedelta(hours=step_hours)]
+            if future:
+                start = future[0]
+    return [start + timedelta(hours=step_hours * i) for i in range(count)]
+
+
+def _hourly_slots(fc: Forecast, target, now: datetime) -> list[datetime]:
+    """3時間ごとの天気・気温の枠（8枠＝24時間分）。"""
+    available = ({t for t, w in fc.hourly_weather if w}
+                 | {t for t, _ in fc.hourly_temps})
+    return _window_slots(target, now, 3, 8, available)
+
+
+def _pop_slots(fc: Forecast, target, now: datetime) -> list[datetime]:
+    """6時間ごとの降水確率の枠（4枠＝24時間分）。"""
+    available = {t for t, p in fc.pops if p}
+    return _window_slots(target, now, 6, 4, available)
+
+
 def render_forecast_page(fc: Forecast, mode: str = "pop",
                          now: datetime | None = None,
                          target=None) -> Image.Image:
@@ -320,42 +399,46 @@ def render_forecast_page(fc: Forecast, mode: str = "pop",
     if day:
         text = day.weather.replace("　", " ").strip()
         _center(d, 140, text, _fit_font(d, text, (19, 17, 15, 13), WIDTH - 28))
-    # 3時間ごとのパネル
+    # 3時間ごとのパネル。今日は現在時刻の枠から24時間分を並べ、
+    # 翌日にまたがる枠は「翌」付きで示す。明日は暦日の0〜21時。
     d.rounded_rectangle([10, 172, 230, 242], radius=12, fill=PANEL)
-    hours = list(range(0, 24, 3))
+    slots = _hourly_slots(fc, target, now)
     xs = [26 + i * 27 for i in range(8)]
-    hourly = {t.hour: w for t, w in fc.hourly_weather if t.date() == target}
-    if not hourly:
+    hourly = dict(fc.hourly_weather)
+    if not any(hourly.get(t) for t in slots):
         _center(d, 192, "3時間ごとの天気は未発表", _font(12), MUTED)
-    for x, h in zip(xs, hours):
-        _center_at(d, x, 175, str(h), _font(11), MUTED)
-        word = hourly.get(h, "")
+    for x, t in zip(xs, slots):
+        label = f"翌{t.hour}" if t.date() != target else str(t.hour)
+        _center_at(d, x, 175, label, _font(11), MUTED)
+        word = hourly.get(t, "")
         if word:
             kind = _word_kind(word)
             if kind == "rain":
                 kind = "cloud_rain"
-            _icon(d, kind, x, 201, 8, night=(h < 6 or h >= 18),
+            _icon(d, kind, x, 201, 8, night=(t.hour < 6 or t.hour >= 18),
                   panel_bg=PANEL)
     if mode == "pop":
-        pops = {t.hour: p for t, p in fc.pops if t.date() == target}
+        pops = dict(fc.pops)
+        pop_slots = _pop_slots(fc, target, now)
         week = _weekly_day(fc, target)
-        if not any(pops.values()) and week and week.pop:
+        if not any(pops.get(t) for t in pop_slots) and week and week.pop:
             # 6時間ごとの降水確率が無い日は週間の1日の値を出す
             d.rounded_rectangle([16, 218, 224, 240], radius=6,
                                 fill=(16, 30, 54))
             _center(d, 221, f"降水確率 {week.pop}%（1日）", _font(15))
         else:
-            for i, h in enumerate((0, 6, 12, 18)):
-                x0 = 16 + i * 54
-                d.rounded_rectangle([x0, 218, x0 + 48, 240], radius=6,
+            for i, t in enumerate(pop_slots):
+                x0 = 14 + i * 54
+                d.rounded_rectangle([x0, 218, x0 + 50, 240], radius=6,
                                     fill=(16, 30, 54))
-                value = pops.get(h, "")
-                _center_at(d, x0 + 24, 221, f"{value}%" if value else "--",
-                           _font(15))
+                value = pops.get(t, "")
+                # ズレて表示されるので、どの時間帯か分かるよう時刻付き
+                text = f"{t.hour}時{value}%" if value else f"{t.hour}時--"
+                _center_at(d, x0 + 25, 222, text,
+                           _fit_font(d, text, (13, 12, 11), 46))
     else:
-        curve = {t.hour: v for t, v in fc.hourly_temps
-                 if t.date() == target}
-        points = [(x, curve[h]) for x, h in zip(xs, hours) if h in curve]
+        curve = dict(fc.hourly_temps)
+        points = [(x, curve[t]) for x, t in zip(xs, slots) if t in curve]
         if len(points) >= 2:
             values = [v for _, v in points]
             lo_v, hi_v = min(values), max(values)

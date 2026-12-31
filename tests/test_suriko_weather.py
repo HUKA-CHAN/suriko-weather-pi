@@ -20,8 +20,10 @@ from suriko_weather.quake import (intensity_label, intensity_rank,
                                   scale_to_intensity, should_alert)
 from suriko_weather.render import (HEIGHT, PREF_CENTROIDS, WIDTH,
                                    _JAPAN_OUTLINES, _area_latlon,
-                                   _badge_style, _square_badge,
-                                   _quake_viewport, render_eew, render_pages,
+                                   _badge_style, _hourly_slots, _pop_slots,
+                                   _slot_key, _square_badge,
+                                   _quake_viewport, render_eew,
+                                   render_forecast_page, render_pages,
                                    render_quake, render_quake_map,
                                    weather_label)
 from suriko_weather.transport import FileTransport
@@ -121,6 +123,52 @@ class TestRender(unittest.TestCase):
         self.assertEqual(len(pages), 5)
         for page in pages:
             self.assertEqual(page.size, (WIDTH, HEIGHT))
+
+    def test_hourly_slots_slide_with_time(self):
+        # 今日の時系列は現在時刻の3時間枠から24時間分並び、
+        # 過ぎた時間が空白にならず翌日にまたがってズレていく
+        from datetime import datetime, timedelta, timezone
+        jst = timezone(timedelta(hours=9))
+        now = datetime(2026, 12, 31, 23, 59, tzinfo=jst)
+        fc = sample_forecast(now)
+        slots = _hourly_slots(fc, now.date(), now)
+        self.assertEqual([t.hour for t in slots],
+                         [21, 0, 3, 6, 9, 12, 15, 18])
+        self.assertEqual(slots[1].date(), now.date() + timedelta(days=1))
+        # 明日ページは暦日の0〜21時のまま
+        tomorrow = now.date() + timedelta(days=1)
+        slots = _hourly_slots(fc, tomorrow, now)
+        self.assertEqual([t.hour for t in slots],
+                         [0, 3, 6, 9, 12, 15, 18, 21])
+        self.assertTrue(all(t.date() == tomorrow for t in slots))
+        # 降水確率（6時間ごと）も現在の枠からズレる
+        pops = _pop_slots(fc, now.date(), now)
+        self.assertEqual([t.hour for t in pops], [18, 0, 6, 12])
+        self.assertEqual(_slot_key(now).hour, 21)
+        # 今日・明日とも降水確率／気温ページが描ける
+        for target in (now.date(), tomorrow):
+            for mode in ("pop", "temp"):
+                page = render_forecast_page(fc, mode, now, target)
+                self.assertEqual(page.size, (WIDTH, HEIGHT))
+
+    def test_hourly_slots_skip_unannounced_current_slot(self):
+        # 発表直後（17時発表で時系列は18時から）は、現在の枠が
+        # 空白にならないよう次の枠から並べる
+        from datetime import datetime, timedelta, timezone
+        jst = timezone(timedelta(hours=9))
+        now = datetime(2026, 12, 31, 17, 10, tzinfo=jst)
+        fc = sample_forecast(now)
+        start = now.replace(hour=18, minute=0)
+        fc.hourly_weather = [(t, w) for t, w in fc.hourly_weather
+                             if t >= start]
+        fc.hourly_temps = [(t, v) for t, v in fc.hourly_temps
+                           if t >= start]
+        fc.pops = [(t, p) for t, p in fc.pops if t >= start]
+        slots = _hourly_slots(fc, now.date(), now)
+        self.assertEqual([t.hour for t in slots],
+                         [18, 21, 0, 3, 6, 9, 12, 15])
+        pops = _pop_slots(fc, now.date(), now)
+        self.assertEqual([t.hour for t in pops], [18, 0, 6, 12])
 
 
 QUAKE_JSON = [

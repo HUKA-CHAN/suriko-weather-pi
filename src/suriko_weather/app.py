@@ -23,16 +23,17 @@ import queue
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 from .encoder import encode_image
 from .eew import (WOLFX_EEW_WS_URL, fetch_latest_eew, parse_wolfx_eew,
                   sample_eew)
-from .jma import fetch_forecast, sample_forecast
+from .jma import JST, fetch_forecast, sample_forecast
 from .quake import (P2P_WS_URL, fetch_quakes, intensity_rank, merge_quakes,
                     parse_p2p_message, sample_quakes, should_alert)
-from .render import (render_eew, render_message, render_pages, render_quake,
-                     render_quake_map)
+from .render import (_slot_key, render_eew, render_message, render_pages,
+                     render_quake, render_quake_map)
 from .transport import FileTransport, UsbTransport, probe_usb
 from .wsclient import run_websocket
 
@@ -209,13 +210,13 @@ def run(args) -> int:
             print(f"送信完了（{args.transport}）")
             return 0
         return _loop(args, transport, frames, quakes,
-                     weather_ready=weather_ready)
+                     weather_ready=weather_ready, fc=fc)
     finally:
         transport.close()
 
 
 def _loop(args, transport, frames, quakes,
-          weather_ready: bool = True) -> int:
+          weather_ready: bool = True, fc=None) -> int:
     """1fps で現在のページを送り続け、切替・予報更新・地震確認を行う。
 
     frames の末尾2枚が地震情報＋震度分布地図（--no-quake 時は天気のみ）。
@@ -224,6 +225,9 @@ def _loop(args, transport, frames, quakes,
     割り込み中の続報（震源・各地の震度）では表示を更新して少し延長する。
     """
     start = time.monotonic()
+    # 時系列パネルは現在時刻の3時間枠から並ぶ。枠が変わったら
+    # 再取得を待たず手元の予報で描き直してズラす（日付替わりも含む）。
+    rendered_slot = _slot_key(datetime.now(JST))
     # 天気がまだ取れていなければ通常の更新間隔（30分）を待たず、
     # 5秒後から短間隔で再試行する。取得済みでも更新に失敗したら
     # 同じ短間隔リトライへ切り替える（下の更新処理参照）。
@@ -358,10 +362,11 @@ def _loop(args, transport, frames, quakes,
                             seen[q.event_id] = rank
             if now >= next_weather_at:
                 try:
-                    _, pages = _load_weather_pages(args)
+                    fc, pages = _load_weather_pages(args)
                     weather = [encode_image(p) for p in pages]
                     frames = weather + ([] if args.no_quake else frames[-2:])
                     page_index = 0
+                    rendered_slot = _slot_key(datetime.now(JST))
                     weather_ready = True
                     weather_attempt = 0
                     next_weather_at = now + args.refresh_minutes * 60
@@ -374,6 +379,22 @@ def _loop(args, transport, frames, quakes,
                     next_weather_at = now + delay
                     print(f"予報更新に失敗（表示継続、{delay:.0f}秒後に"
                           f"再試行）: {e}", file=sys.stderr)
+            current_slot = _slot_key(datetime.now(JST))
+            if fc is not None and current_slot != rendered_slot:
+                # 3時間枠が変わった: 時系列をズラして描き直す。
+                # 再取得が失敗していても手元の予報で進める。
+                try:
+                    weather = [encode_image(p)
+                               for p in render_pages(fc)]
+                    frames = weather + ([] if args.no_quake
+                                        else frames[-2:])
+                    page_index %= len(frames)
+                    rendered_slot = current_slot
+                    print("時系列を更新しました")
+                except Exception as e:
+                    rendered_slot = current_slot
+                    print(f"時系列の再描画に失敗（表示継続）: {e}",
+                          file=sys.stderr)
             if (not args.no_quake
                     and now - last_quake_check >= args.quake_seconds):
                 last_quake_check = now
