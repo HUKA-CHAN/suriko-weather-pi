@@ -91,6 +91,44 @@ def _fit_font(draw, text: str, sizes, max_w: int):
                  if _text_w(draw, text, _font(s)) <= max_w), _font(sizes[-1]))
 
 
+def _weather_text_layout(draw, text: str, max_w: int):
+    """予報文のフォントと行分け。1行に収まれば1行、長い文は2行に折る。
+
+    以前は最小13pxでも収まらない長い予報文（例:「くもり 夜晴れ
+    所により 夕方まで雨で雷を伴う」）が左右にはみ出していた。
+    2行に折る場合は、空白の位置を優先しつつ2行の幅が揃う
+    分割点を選ぶ。どうしても2行に入らない文はさらに縮小する。
+    """
+    for size in (19, 17, 15, 13):
+        if _text_w(draw, text, _font(size)) <= max_w:
+            return _font(size), [text]
+    for size in (16, 15, 14, 13, 12, 11, 10, 9):
+        font = _font(size)
+        best = None
+        for i in range(1, len(text)):
+            left, right = text[:i].strip(), text[i:].strip()
+            if not left or not right:
+                continue
+            lw = _text_w(draw, left, font)
+            rw = _text_w(draw, right, font)
+            if lw > max_w or rw > max_w:
+                continue
+            # 空白での分割を優先し、その中で2行の幅差が小さいものを選ぶ
+            score = (0 if text[i - 1] == " " or text[i] == " " else 1,
+                     abs(lw - rw))
+            if best is None or score < best[0]:
+                best = (score, [left, right])
+        if best:
+            return font, best[1]
+    # ここまで来るのは想定外の長文。最小フォントで折って2行に切る
+    font = _font(9)
+    lines = _wrap(draw, text, font, max_w)
+    if len(lines) > 2:
+        lines = lines[:2]
+        lines[1] = lines[1][:-1] + "…"
+    return font, lines
+
+
 def _right(draw, x_right: float, y: float, text: str, font, fill=FG):
     draw.text((x_right - _text_w(draw, text, font), y), text,
               font=font, fill=fill)
@@ -398,7 +436,15 @@ def render_forecast_page(fc: Forecast, mode: str = "pop",
         _right(d, 212, 98, f"{lo}°", _font(30), BLUE)
     if day:
         text = day.weather.replace("　", " ").strip()
-        _center(d, 140, text, _fit_font(d, text, (19, 17, 15, 13), WIDTH - 28))
+        font, lines = _weather_text_layout(d, text, WIDTH - 28)
+        if len(lines) == 1:
+            _center(d, 140, lines[0], font)
+        else:
+            # 2行はパネル（y=172）の上に収まるよう少し上から並べる
+            y = 136
+            for line in lines:
+                _center(d, y, line, font)
+                y += font.size + 3
     # 3時間ごとのパネル。今日は現在時刻の枠から24時間分を並べ、
     # 翌日にまたがる枠は「翌」付きで示す。明日は暦日の0〜21時。
     d.rounded_rectangle([10, 172, 230, 242], radius=12, fill=PANEL)

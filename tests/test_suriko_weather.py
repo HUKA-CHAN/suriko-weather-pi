@@ -22,8 +22,9 @@ from suriko_weather.quake import (intensity_label, intensity_rank,
 from suriko_weather.render import (HEIGHT, PREF_CENTROIDS, WIDTH,
                                    _JAPAN_OUTLINES, _area_latlon,
                                    _badge_style, _hourly_slots, _pop_slots,
-                                   _slot_key, _square_badge,
-                                   _quake_viewport, render_eew,
+                                   _slot_key, _square_badge, _text_w,
+                                   _quake_viewport, _weather_text_layout,
+                                   render_eew,
                                    render_warnings,
                                    render_forecast_page, render_pages,
                                    render_quake, render_quake_map,
@@ -377,6 +378,32 @@ class TestQuake(unittest.TestCase):
             self.assertTrue(xs)
             self.assertGreaterEqual(min(xs), 30)
             self.assertLessEqual(max(xs), WIDTH - 31)
+
+    def test_long_weather_text_wraps_inside_width(self):
+        # 長い予報文は左右にはみ出さず2行に折り返す
+        # （2027-01-01実機で「くもり 夜晴れ 所により 夕方まで
+        # 雨で雷を伴う」がはみ出した回帰の防止）
+        from PIL import Image, ImageDraw
+        draw = ImageDraw.Draw(Image.new("RGB", (WIDTH, HEIGHT)))
+        long_text = "くもり 夜晴れ 所により 夕方まで雨で雷を伴う"
+        font, lines = _weather_text_layout(draw, long_text, WIDTH - 28)
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertLessEqual(_text_w(draw, line, font), WIDTH - 28)
+        # 短い文は従来どおり1行
+        font, lines = _weather_text_layout(draw, "晴れ 時々 くもり",
+                                           WIDTH - 28)
+        self.assertEqual(lines, ["晴れ 時々 くもり"])
+        # 実描画でも予報文の帯（y=132〜171）の文字が左右14px内側に収まる
+        fc = sample_forecast()
+        fc.days[0].weather = long_text.replace(" ", "　")
+        img = render_forecast_page(fc, "pop")
+        px = img.load()
+        xs = [x for y in range(132, 172) for x in range(WIDTH)
+              if sum(px[x, y]) > 500]
+        self.assertTrue(xs)
+        self.assertGreaterEqual(min(xs), 13)
+        self.assertLessEqual(max(xs), WIDTH - 14)
 
 
 P2P_JSON = [
