@@ -242,3 +242,147 @@ def sample_forecast(now: datetime | None = None) -> Forecast:
     fc.weekly = [WeeklyDay(today + timedelta(days=i), codes[i], pops[i],
                            str(2 + i % 3), str(10 + i % 4)) for i in range(7)]
     return fc
+
+
+# --- 警報・注意報 ---------------------------------------------------------
+# 出典データ: https://www.jma.go.jp/bosai/warning/data/warning/{office}.json
+# areaTypes[0] が一次細分区域（北西部など）、[1] が市町村等（千葉市など）。
+# コード対応は気象庁「警戒レベル等対応コード表」に従う
+# （2026-05-29 の運用切替後のレベル付き名称）。
+WARNING_URL = "https://www.jma.go.jp/bosai/warning/data/warning/{office}.json"
+
+WARNING_NAMES = {
+    "02": "暴風雪警報", "03": "レベル3大雨警報", "04": "洪水警報",
+    "05": "暴風警報", "06": "大雪警報", "07": "波浪警報",
+    "08": "レベル3高潮警報", "09": "レベル3土砂災害警報",
+    "10": "レベル2大雨注意報", "12": "大雪注意報", "13": "風雪注意報",
+    "14": "雷注意報", "15": "強風注意報", "16": "波浪注意報",
+    "17": "融雪注意報", "18": "洪水注意報", "19": "レベル2高潮注意報",
+    "20": "濃霧注意報", "21": "乾燥注意報", "22": "なだれ注意報",
+    "23": "低温注意報", "24": "霜注意報", "25": "着氷注意報",
+    "26": "着雪注意報", "27": "その他の注意報",
+    "29": "レベル2土砂災害注意報",
+    "32": "暴風雪特別警報", "33": "レベル5大雨特別警報",
+    "35": "暴風特別警報", "36": "大雪特別警報", "37": "波浪特別警報",
+    "38": "レベル5高潮特別警報", "39": "レベル5土砂災害特別警報",
+    "43": "レベル4大雨危険警報", "48": "レベル4高潮危険警報",
+    "49": "レベル4土砂災害危険警報",
+}
+
+# 千葉県の一次細分区域（表示用。未知のコードはそのまま出す）
+WARNING_AREA_NAMES = {"120010": "北西部", "120020": "北東部",
+                      "120030": "南部"}
+
+
+def warning_severity(name: str) -> int:
+    """特別警報4 > 危険警報3 > 警報2 > 注意報1。"""
+    if "特別警報" in name:
+        return 4
+    if "危険警報" in name:
+        return 3
+    if name.endswith("警報"):
+        return 2
+    if name.endswith("注意報"):
+        return 1
+    return 0
+
+
+@dataclass
+class WarningItem:
+    code: str
+    name: str
+    status: str = ""  # 発表 / 継続 など
+
+    @property
+    def severity(self) -> int:
+        return warning_severity(self.name)
+
+    @property
+    def kind_label(self) -> str:
+        return {4: "特別警報", 3: "危険警報", 2: "警報",
+                1: "注意報"}.get(self.severity, "")
+
+
+@dataclass
+class Warnings:
+    office_name: str
+    report_time: datetime
+    headline: str = ""
+    city_name: str = "千葉市"
+    city_items: list[WarningItem] = field(default_factory=list)
+    area_name: str = ""  # 一次細分区域（例: 北西部）
+    area_items: list[WarningItem] = field(default_factory=list)
+    # 県内全域の和集合（区域名つき。千葉市に無くても県内にあるもの用）
+    pref_items: list[tuple[str, WarningItem]] = field(default_factory=list)
+
+    @property
+    def max_severity(self) -> int:
+        items = self.city_items or self.area_items
+        return max((i.severity for i in items), default=0)
+
+
+def _warning_items(area: dict) -> list[WarningItem]:
+    items = []
+    for w in area.get("warnings", []):
+        code = str(w.get("code", ""))
+        status = str(w.get("status", ""))
+        if code in ("", "00") or status == "解除" or "はなし" in status:
+            continue
+        name = WARNING_NAMES.get(code, f"警報・注意報（コード{code}）")
+        items.append(WarningItem(code, name, status))
+    items.sort(key=lambda i: (-i.severity, i.code))
+    return items
+
+
+def parse_warnings(data: dict, area_code: str = "120010",
+                   city_code: str = "1210000",
+                   city_name: str = "千葉市") -> Warnings:
+    """警報・注意報JSONを Warnings に変換する。"""
+    ws = Warnings(
+        office_name=data.get("publishingOffice", ""),
+        report_time=_dt(data["reportDatetime"]),
+        headline=(data.get("headlineText") or "").strip(),
+        city_name=city_name,
+        area_name=WARNING_AREA_NAMES.get(area_code, ""),
+    )
+    seen_pref: set[tuple[str, str]] = set()
+    for area_type in data.get("areaTypes", []):
+        for area in area_type.get("areas", []):
+            code = str(area.get("code", ""))
+            items = _warning_items(area)
+            if code == city_code:
+                ws.city_items = items
+            if code == area_code:
+                ws.area_items = items
+            # 一次細分区域（6桁）だけを県内一覧に使う
+            if len(code) == 6:
+                region = WARNING_AREA_NAMES.get(code, code)
+                for item in items:
+                    if (region, item.code) not in seen_pref:
+                        seen_pref.add((region, item.code))
+                        ws.pref_items.append((region, item))
+    ws.pref_items.sort(key=lambda p: (-p[1].severity, p[1].code, p[0]))
+    return ws
+
+
+def fetch_warnings(office_code: str = "120000", area_code: str = "120010",
+                   city_code: str = "1210000", city_name: str = "千葉市",
+                   timeout: float = 20) -> Warnings:
+    return parse_warnings(
+        _get_json(WARNING_URL.format(office=office_code), timeout),
+        area_code, city_code, city_name)
+
+
+def sample_warnings(now: datetime | None = None) -> Warnings:
+    """ネットなし・テスト用のサンプル（実在の発表ではない）。"""
+    now = (now or datetime.now(JST)).replace(minute=0, second=0,
+                                            microsecond=0)
+    items = [WarningItem(code, WARNING_NAMES[code], "発表")
+             for code in ("14", "15", "20", "16")]
+    return Warnings(
+        office_name="サンプル", report_time=now,
+        headline="千葉県では、強風や高波、濃霧による視程障害に"
+                 "注意してください。",
+        city_name="千葉市", city_items=list(items),
+        area_name="北西部", area_items=list(items),
+        pref_items=[("北西部", i) for i in items])

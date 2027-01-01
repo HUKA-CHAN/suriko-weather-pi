@@ -13,7 +13,8 @@ from suriko_weather import protocol as P
 from suriko_weather.eew import parse_wolfx_eew, sample_eew
 from suriko_weather.encoder import encode_image, split_annexb
 from suriko_weather.jma import (parse_amedas, parse_forecast, parse_hourly,
-                               sample_forecast)
+                               parse_warnings, sample_forecast,
+                               sample_warnings, warning_severity)
 from suriko_weather.quake import (intensity_label, intensity_rank,
                                   parse_p2p_history, parse_p2p_message,
                                   parse_quake_list, sample_quakes,
@@ -23,6 +24,7 @@ from suriko_weather.render import (HEIGHT, PREF_CENTROIDS, WIDTH,
                                    _badge_style, _hourly_slots, _pop_slots,
                                    _slot_key, _square_badge,
                                    _quake_viewport, render_eew,
+                                   render_warnings,
                                    render_forecast_page, render_pages,
                                    render_quake, render_quake_map,
                                    weather_label)
@@ -188,6 +190,88 @@ QUAKE_JSON = [
      "anm": "熊本県天草・芦北地方", "cod": "+32.4+130.5+0/", "mag": "2.8",
      "maxi": "3", "int": [{"code": "43", "maxi": "3", "city": []}]},
 ]
+
+
+WARNING_JSON = {
+    "reportDatetime": "2026-12-31T23:10:00+09:00",
+    "publishingOffice": "銚子地方気象台",
+    "headlineText": "千葉県では、強風や高波に注意してください。",
+    "areaTypes": [
+        {"areas": [
+            {"code": "120010", "warnings": [
+                {"code": "15", "status": "継続"},
+                {"code": "03", "status": "発表"},
+                {"code": "20", "status": "解除"}]},
+            {"code": "120020", "warnings": [
+                {"code": "16", "status": "発表"}]},
+            {"code": "120030", "warnings": [
+                {"code": "00", "status": "発表警報・注意報はなし"}]},
+        ]},
+        {"areas": [
+            {"code": "1210000", "warnings": [
+                {"code": "14", "status": "発表"},
+                {"code": "15", "status": "継続"}]},
+            {"code": "1220200", "warnings": [
+                {"code": "16", "status": "発表"}]},
+        ]},
+    ],
+}
+
+
+class TestWarnings(unittest.TestCase):
+    def test_parse_city_area_and_pref(self):
+        ws = parse_warnings(WARNING_JSON)
+        # 千葉市が主。解除は除き、深刻度順に並ぶ
+        self.assertEqual([i.name for i in ws.city_items],
+                         ["雷注意報", "強風注意報"])
+        self.assertEqual(ws.area_name, "北西部")
+        self.assertEqual([i.name for i in ws.area_items],
+                         ["レベル3大雨警報", "強風注意報"])
+        self.assertEqual(ws.max_severity, 1)  # 千葉市基準
+        # 県内一覧は一次細分区域のみ（市町村は重ねない）
+        self.assertIn(("北東部", "16"),
+                      [(r, i.code) for r, i in ws.pref_items])
+        self.assertNotIn("南部", [r for r, _ in ws.pref_items])
+        self.assertGreater(warning_severity("大雨特別警報"),
+                           warning_severity("レベル4大雨危険警報"))
+        self.assertGreater(warning_severity("暴風警報"),
+                           warning_severity("強風注意報"))
+
+    def test_parse_none(self):
+        data = {**WARNING_JSON, "headlineText": "",
+                "areaTypes": [{"areas": [
+                    {"code": "120010", "warnings": [
+                        {"code": "00",
+                         "status": "発表警報・注意報はなし"}]}]},
+                    {"areas": [
+                        {"code": "1210000", "warnings": [
+                            {"code": "00",
+                             "status": "発表警報・注意報はなし"}]}]}]}
+        ws = parse_warnings(data)
+        self.assertEqual(ws.city_items, [])
+        self.assertEqual(ws.max_severity, 0)
+
+    def test_render_warnings_and_page_order(self):
+        ws = parse_warnings(WARNING_JSON)
+        none_ws = sample_warnings()
+        none_ws.city_items = []
+        none_ws.area_items = []
+        none_ws.pref_items = []
+        none_ws.headline = ""
+        for img in (render_warnings(ws), render_warnings(none_ws),
+                    render_warnings(sample_warnings()),
+                    render_warnings(None)):
+            self.assertEqual(img.size, (WIDTH, HEIGHT))
+        # 天気5＋警報・注意報＋地震2 = 8ページ、警報は週間(5枚目)の次
+        pages = render_pages(sample_forecast(), quakes=sample_quakes(),
+                             warnings=ws, include_warnings=True)
+        self.assertEqual(len(pages), 8)
+        # 警報ページの最下行も丸角の安全幅内（モカちゃんは右下の絵）
+        px = pages[5].load()
+        xs = [x for y in range(266, HEIGHT) for x in range(160)
+              if sum(px[x, y]) > 300]
+        self.assertTrue(xs)
+        self.assertGreaterEqual(min(xs), 30)
 
 
 class TestQuake(unittest.TestCase):
@@ -395,10 +479,12 @@ class TestStartupRetry(unittest.TestCase):
         dns_error = OSError("Temporary failure in name resolution")
         with mock.patch.object(app_module, "_load_weather_pages",
                                side_effect=dns_error):
-            fc, pages, ready = app_module._load_initial_weather_pages(
-                SimpleNamespace(once=False))
+            fc, pages, ready, warnings = \
+                app_module._load_initial_weather_pages(
+                    SimpleNamespace(once=False))
         self.assertIsNone(fc)
         self.assertFalse(ready)
+        self.assertIsNone(warnings)
         self.assertEqual(len(pages), 1)
         self.assertEqual(pages[0].size, (WIDTH, HEIGHT))
 

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .jma import DayForecast, Forecast, JST
+from .jma import DayForecast, Forecast, JST, Warnings
 from .quake import Earthquake, PREF_NAMES, intensity_label, intensity_rank
 
 WIDTH, HEIGHT = 240, 296
@@ -1195,13 +1195,199 @@ def _center_at(draw, cx: float, y: float, text: str, font, fill=FG):
               font=font, fill=fill)
 
 
+# --- 警報・注意報ページ ---------------------------------------------------
+_WARNING_COLORS = {  # 深刻度 → (見出し帯, バッジ)
+    4: ((122, 24, 96), (190, 40, 150)),
+    3: ((168, 32, 24), (220, 60, 40)),
+    2: ((168, 32, 24), (220, 60, 40)),
+    1: ((150, 98, 8), (232, 160, 32)),
+    0: ((18, 92, 72), (40, 160, 120)),
+}
+
+
+def _draw_moka(img: Image.Image, cx: float, cy: float, w: float = 44):
+    """モカちゃんを小さく描く（ベージュのふわふわ＋黒ヘッドホン）。
+
+    参考イメージ（workspace/user/media_library/image/image-9e965f8f.png）
+    の特徴: クリーム色の顔、黒い点の目、小さな笑顔、ピンクの頬。
+    4倍解像度で描いて縮小し、輪郭を滑らかにする。
+    """
+    ss = 4
+    size = int(w * 1.25)
+    overlay = Image.new("RGBA", (size * ss, size * ss), (0, 0, 0, 0))
+    d = ImageDraw.Draw(overlay)
+    u = ss  # 単位
+    cx0, cy0 = size * ss / 2, size * ss / 2
+    body_w, body_h = w * u, w * 1.12 * u
+    # 体（ベージュの豆型）
+    d.rounded_rectangle(
+        [cx0 - body_w / 2, cy0 - body_h / 2,
+         cx0 + body_w / 2, cy0 + body_h / 2],
+        radius=body_w * 0.46, fill=(232, 213, 183, 255))
+    # ヘッドホンのバンド
+    band_w = max(3, int(w * 0.11 * u))
+    d.arc([cx0 - body_w * 0.52, cy0 - body_h * 0.58,
+           cx0 + body_w * 0.52, cy0 + body_h * 0.18],
+          start=180, end=360, fill=(38, 38, 42, 255), width=band_w)
+    # 顔（クリーム色、やや右寄り）
+    face_w, face_h = body_w * 0.62, body_h * 0.52
+    fx, fy = cx0 + body_w * 0.08, cy0 - body_h * 0.10
+    d.rounded_rectangle([fx - face_w / 2, fy - face_h / 2,
+                         fx + face_w / 2, fy + face_h / 2],
+                        radius=face_w * 0.42, fill=(253, 238, 214, 255))
+    # イヤーカップ
+    cup_w, cup_h = body_w * 0.20, body_h * 0.34
+    for side in (-1, 1):
+        ex = cx0 + side * body_w * 0.50
+        ey = cy0 - body_h * 0.16
+        d.rounded_rectangle([ex - cup_w / 2, ey - cup_h / 2,
+                             ex + cup_w / 2, ey + cup_h / 2],
+                            radius=cup_w * 0.45, fill=(38, 38, 42, 255))
+    # 頬（ピンク）
+    for side in (-1, 1):
+        px = fx + side * face_w * 0.34
+        py = fy + face_h * 0.16
+        r = face_w * 0.13
+        d.ellipse([px - r, py - r * 0.72, px + r, py + r * 0.72],
+                  fill=(248, 176, 168, 200))
+    # 目（黒い点）と笑顔
+    eye_r = max(2.0, w * 0.045 * u)
+    for side in (-1, 1):
+        ex = fx + side * face_w * 0.21
+        ey = fy - face_h * 0.04
+        d.ellipse([ex - eye_r, ey - eye_r, ex + eye_r, ey + eye_r],
+                  fill=(30, 26, 24, 255))
+    mouth_w = face_w * 0.20
+    d.arc([fx - mouth_w / 2, fy + face_h * 0.02,
+           fx + mouth_w / 2, fy + face_h * 0.30],
+          start=15, end=165, fill=(30, 26, 24, 255),
+          width=max(2, int(w * 0.035 * u)))
+    # 小さな腕
+    d.arc([cx0 - body_w * 0.30, cy0 + body_h * 0.08,
+           cx0 + body_w * 0.22, cy0 + body_h * 0.52],
+          start=20, end=120, fill=(214, 191, 156, 255),
+          width=max(3, int(w * 0.09 * u)))
+    overlay = overlay.resize((size, size), Image.LANCZOS)
+    img.paste(overlay, (int(cx - size / 2), int(cy - size / 2)), overlay)
+
+
+def render_warnings(ws: Warnings | None) -> Image.Image:
+    """警報・注意報ページ（千葉市を主、県内を補足。右下にモカちゃん）。"""
+    img = Image.new("RGB", (WIDTH, HEIGHT), BG)
+    d = ImageDraw.Draw(img)
+    severity = ws.max_severity if ws else 0
+    header = (_WARNING_COLORS[severity][0] if ws else (52, 66, 84))
+    d.rectangle([0, 0, WIDTH, 44], fill=header)
+    _center(d, 7, "警報・注意報", _font(21))
+
+    if ws is None:
+        _center(d, 104, "警報・注意報を", _font(18))
+        _center(d, 132, "取得できません", _font(18))
+        _center(d, 168, "次の更新で再試行します", _font(13), MUTED)
+        _draw_moka(img, 208, 260, 42)
+        d = ImageDraw.Draw(img)
+        d.text((32, 268), "出典:気象庁", font=_font(11), fill=MUTED)
+        return img
+
+    items = ws.city_items
+    d.text((16, 52), ws.city_name, font=_font(19), fill=FG)
+    if items:
+        summary = "・".join(
+            f"{label}{sum(1 for i in items if i.kind_label == label)}件"
+            for label in ("特別警報", "危険警報", "警報", "注意報")
+            if any(i.kind_label == label for i in items))
+    else:
+        summary = "発表なし"
+    _right(d, 228, 56, summary, _font(14),
+           ACCENT if items else (120, 220, 160))
+
+    # 見出し文の行数から、警報行を何件並べられるか決める
+    # （見出しパネル下端は242、フッターとモカちゃんに重ねない）
+    headline_lines = (_wrap(d, ws.headline, _font(12), WIDTH - 36)
+                      if ws.headline else [])
+    if len(headline_lines) > 3:
+        headline_lines = headline_lines[:3]
+        headline_lines[-1] = headline_lines[-1][:-1] + "…"
+    panel_h = 8 + len(headline_lines) * 15 if headline_lines else 0
+    headline_top = 242 - panel_h if headline_lines else 242
+
+    y = 82
+    if items:
+        capacity = max(1, (headline_top - 4 - y) // 28)
+        shown = items[:capacity]
+        if len(items) > len(shown) and len(shown) > 1:
+            shown = shown[:-1]  # 「ほかn件」の行の分を空ける
+        for item in shown:
+            _, badge = _WARNING_COLORS[item.severity]
+            d.rounded_rectangle([12, y, 228, y + 25], radius=8, fill=PANEL)
+            d.rounded_rectangle([17, y + 3, 17 + 52, y + 22], radius=6,
+                                fill=badge)
+            _center_at(d, 17 + 26, y + 5, item.kind_label, _font(12),
+                       (255, 255, 255))
+            name_font = _fit_font(d, item.name, (17, 16, 15, 14), 108)
+            d.text((76, y + 3), item.name, font=name_font, fill=FG)
+            if item.status:
+                _right(d, 222, y + 6, item.status, _font(12), MUTED)
+            y += 28
+        if len(items) > len(shown):
+            _center(d, y, f"ほか{len(items) - len(shown)}件", _font(13),
+                    MUTED)
+            y += 18
+    else:
+        # 発表なし: 緑の○と文言で、安心して読める表示にする
+        cx, cy, r = 120, 122, 26
+        d.ellipse([cx - r, cy - r, cx + r, cy + r],
+                  outline=(90, 210, 150), width=4)
+        d.line([cx - 12, cy + 1, cx - 4, cy + 10], fill=(90, 210, 150),
+               width=5)
+        d.line([cx - 4, cy + 10, cx + 13, cy - 10], fill=(90, 210, 150),
+               width=5)
+        _center(d, 158, "発表中の警報・注意報は", _font(16))
+        _center(d, 182, "ありません", _font(16))
+        y = 212
+
+    # 見出し文（気象庁の文言そのまま、最大3行）
+    if headline_lines:
+        top = max(headline_top, y + 2)
+        d.rounded_rectangle([12, top, 228, top + panel_h], radius=8,
+                            fill=(16, 30, 54))
+        ly = top + 5
+        for line in headline_lines:
+            d.text((18, ly), line, font=_font(12), fill=FG)
+            ly += 15
+        y = top + panel_h + 4
+
+    # 県内の補足（千葉市と違うものがあるときだけ1行）
+    city_codes = {i.code for i in items}
+    others = [(region, i) for region, i in ws.pref_items
+              if i.code not in city_codes]
+    if others and y < 240:
+        text = "県内: " + "、".join(
+            f"{region} {i.name}" for region, i in others[:3])
+        d.text((16, y), text,
+               font=_fit_font(d, text, (12, 11, 10, 9), WIDTH - 32),
+               fill=MUTED)
+
+    # フッター（右下のモカちゃんと重ならないよう左寄せ・安全幅内）
+    _draw_moka(img, 208, 260, 42)
+    d = ImageDraw.Draw(img)
+    footer = f"{ws.office_name} {ws.report_time:%m/%d %H:%M}発表"
+    d.text((32, 250), footer,
+           font=_fit_font(d, footer, (12, 11, 10), 148), fill=MUTED)
+    d.text((32, 268), "出典:気象庁", font=_font(11), fill=MUTED)
+    return img
+
+
 def render_pages(fc: Forecast, now: datetime | None = None,
                  quakes: list[Earthquake] | None = None,
-                 local_pref_code: str = "12") -> list[Image.Image]:
-    """天気5ページ（+ quakes を渡すと地震情報＋震度分布地図）。
+                 local_pref_code: str = "12",
+                 warnings: Warnings | None = None,
+                 include_warnings: bool = False) -> list[Image.Image]:
+    """天気5ページ（+ 警報・注意報 + 地震情報＋震度分布地図）。
 
-    今日の降水確率・気温、明日の降水確率・気温、週間、地震情報、
-    震度分布地図の順。
+    今日の降水確率・気温、明日の降水確率・気温、週間、警報・注意報、
+    地震情報、震度分布地図の順。include_warnings=True のときだけ
+    警報ページを入れ、warnings=None なら「取得できません」を出す。
     """
     now = now or datetime.now(JST)
     if fc.is_stale(now):
@@ -1215,6 +1401,8 @@ def render_pages(fc: Forecast, now: datetime | None = None,
                  render_forecast_page(fc, "pop", now, tomorrow),
                  render_forecast_page(fc, "temp", now, tomorrow),
                  render_weekly(fc)]
+    if include_warnings:
+        pages.append(render_warnings(warnings))
     if quakes is not None:
         latest = quakes[0] if quakes else None
         pages.append(render_quake(latest, recent=quakes,

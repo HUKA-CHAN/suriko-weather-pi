@@ -9,7 +9,8 @@
   python -m suriko_weather --transport usb
 
 常時表示では天気5ページ（今日の降水確率／気温、明日の降水確率／気温、週間）＋
-地震情報＋震度分布地図を切り替える。地震情報は
+警報・注意報＋地震情報＋震度分布地図を切り替える。警報・注意報は
+気象庁JSONを10分ごとに確認する。地震情報は
 P2P地震情報の WebSocket で即時受信し（HTTP履歴＋気象庁JSONの
 ポーリングがフォールバック）、新しい地震（既定: 最大震度3以上）が
 あれば地震情報と震度分布地図を交互に割り込み表示する。続報
@@ -29,11 +30,12 @@ from pathlib import Path
 from .encoder import encode_image
 from .eew import (WOLFX_EEW_WS_URL, fetch_latest_eew, parse_wolfx_eew,
                   sample_eew)
-from .jma import JST, fetch_forecast, sample_forecast
+from .jma import (JST, fetch_forecast, fetch_warnings, sample_forecast,
+                  sample_warnings)
 from .quake import (P2P_WS_URL, fetch_quakes, intensity_rank, merge_quakes,
                     parse_p2p_message, sample_quakes, should_alert)
 from .render import (_slot_key, render_eew, render_message, render_pages,
-                     render_quake, render_quake_map)
+                     render_quake, render_quake_map, render_warnings)
 from .transport import FileTransport, UsbTransport, probe_usb
 from .wsclient import run_websocket
 
@@ -59,6 +61,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--refresh-minutes", type=float, default=30,
                    help="予報の再取得間隔（分）")
     p.add_argument("--fps", type=int, default=1, help="フレーム送信間隔の逆数")
+    p.add_argument("--city-code", default="1210000",
+                   help="警報・注意報の市町村コード（千葉市=1210000）")
+    p.add_argument("--city-name", default="千葉市",
+                   help="警報・注意報ページの市町村名")
+    p.add_argument("--no-warning", action="store_true",
+                   help="警報・注意報ページを表示しない")
+    p.add_argument("--warning-seconds", type=float, default=600,
+                   help="警報・注意報の確認間隔（秒）")
     p.add_argument("--no-quake", action="store_true",
                    help="地震ページを表示しない")
     p.add_argument("--quake-seconds", type=float, default=60,
@@ -78,13 +88,30 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _load_warnings(args):
+    """警報・注意報。取得失敗時は None（ページは「取得できません」）。"""
+    if args.no_warning:
+        return None
+    if args.sample:
+        return sample_warnings()
+    try:
+        return fetch_warnings(args.office_code, args.area_code,
+                              args.city_code, args.city_name)
+    except Exception as e:
+        print(f"警報・注意報の取得に失敗: {e}", file=sys.stderr)
+        return None
+
+
 def _load_weather_pages(args):
     if args.sample:
         fc = sample_forecast()
     else:
         fc = fetch_forecast(args.office_code, args.area_code,
                             args.temp_point_code)
-    return fc, render_pages(fc)
+    warnings = _load_warnings(args)
+    pages = render_pages(fc, warnings=warnings,
+                         include_warnings=not args.no_warning)
+    return fc, pages, warnings
 
 
 # 天気取得に失敗したときの再試行間隔（秒）。Pi 再起動直後は DNS が
@@ -102,20 +129,20 @@ def _weather_retry_delay(attempt: int) -> float:
 def _load_initial_weather_pages(args):
     """起動時の天気取得。常駐モードでは失敗しても落ちない。
 
-    戻り値は (予報 or None, ページ一覧, 取得済みか)。
+    戻り値は (予報 or None, ページ一覧, 取得済みか, 警報・注意報)。
     取得できなければ待機ページを返し、ループ側が短間隔で再試行する。
     --once では従来どおり例外を上げて失敗を呼び出し側へ伝える。
     """
     try:
-        fc, pages = _load_weather_pages(args)
-        return fc, pages, True
+        fc, pages, warnings = _load_weather_pages(args)
+        return fc, pages, True, warnings
     except Exception as e:
         if args.once:
             raise
         print(f"天気予報の初回取得に失敗（待機表示で再試行します）: {e}",
               file=sys.stderr)
         waiting = render_message("天気予報", "取得中です。ネットワーク接続を待っています")
-        return None, [waiting], False
+        return None, [waiting], False, None
 
 
 def _open_transport(transport, first_frame, retry: bool,
@@ -169,7 +196,7 @@ def run(args) -> int:
         print(probe_usb())
         return 0
     out = Path(args.out_dir)
-    fc, pages, weather_ready = _load_initial_weather_pages(args)
+    fc, pages, weather_ready, warnings = _load_initial_weather_pages(args)
     quakes = [] if args.no_quake else _load_quakes(args)
     if not args.no_quake:
         pages = pages + _quake_pages(args, quakes)
@@ -210,16 +237,18 @@ def run(args) -> int:
             print(f"送信完了（{args.transport}）")
             return 0
         return _loop(args, transport, frames, quakes,
-                     weather_ready=weather_ready, fc=fc)
+                     weather_ready=weather_ready, fc=fc,
+                     warnings=warnings)
     finally:
         transport.close()
 
 
 def _loop(args, transport, frames, quakes,
-          weather_ready: bool = True, fc=None) -> int:
+          weather_ready: bool = True, fc=None, warnings=None) -> int:
     """1fps で現在のページを送り続け、切替・予報更新・地震確認を行う。
 
-    frames の末尾2枚が地震情報＋震度分布地図（--no-quake 時は天気のみ）。
+    frames は天気＋警報・注意報＋地震情報＋震度分布地図の順
+    （--no-warning / --no-quake でそれぞれ省略）。
     新しい地震が閾値以上なら、地震情報と震度分布地図（割り込み版）を
     --quake-alert-seconds の間交互に表示してから通常切替へ戻る。
     割り込み中の続報（震源・各地の震度）では表示を更新して少し延長する。
@@ -239,6 +268,16 @@ def _loop(args, transport, frames, quakes,
     if not quakes and not args.no_quake and not args.sample:
         last_quake_check = start - max(
             0.0, args.quake_seconds - min(10.0, args.quake_seconds))
+    # 天気ページの後ろに付く枚数（警報1枚＋地震2枚）。天気の再描画で
+    # 後ろを落とさないために使う
+    tail_count = ((0 if args.no_warning else 1)
+                  + (0 if args.no_quake else 2))
+
+    # 警報・注意報は天気（30分）より短い間隔で確認する。
+    # 初回取得に失敗していたら60秒後に再試行する
+    next_warning_at = start + (args.warning_seconds
+                               if warnings is not None or args.no_warning
+                               or args.sample else 60)
     page_index = 0
     next_page_at = start + args.page_seconds
     alert_until = 0.0
@@ -362,9 +401,10 @@ def _loop(args, transport, frames, quakes,
                             seen[q.event_id] = rank
             if now >= next_weather_at:
                 try:
-                    fc, pages = _load_weather_pages(args)
+                    fc, pages, warnings = _load_weather_pages(args)
                     weather = [encode_image(p) for p in pages]
                     frames = weather + ([] if args.no_quake else frames[-2:])
+                    next_warning_at = now + args.warning_seconds
                     page_index = 0
                     rendered_slot = _slot_key(datetime.now(JST))
                     weather_ready = True
@@ -384,8 +424,9 @@ def _loop(args, transport, frames, quakes,
                 # 3時間枠が変わった: 時系列をズラして描き直す。
                 # 再取得が失敗していても手元の予報で進める。
                 try:
-                    weather = [encode_image(p)
-                               for p in render_pages(fc)]
+                    weather = [encode_image(p) for p in render_pages(
+                        fc, warnings=warnings,
+                        include_warnings=not args.no_warning)]
                     frames = weather + ([] if args.no_quake
                                         else frames[-2:])
                     page_index %= len(frames)
@@ -395,6 +436,17 @@ def _loop(args, transport, frames, quakes,
                     rendered_slot = current_slot
                     print(f"時系列の再描画に失敗（表示継続）: {e}",
                           file=sys.stderr)
+            if weather_ready and not args.no_warning and not args.sample \
+                    and now >= next_warning_at:
+                fresh_warnings = _load_warnings(args)
+                if fresh_warnings is not None:
+                    warnings = fresh_warnings
+                    index = len(frames) - tail_count
+                    frames[index] = encode_image(render_warnings(warnings))
+                    next_warning_at = now + args.warning_seconds
+                    print("警報・注意報を更新しました")
+                else:
+                    next_warning_at = now + 60
             if (not args.no_quake
                     and now - last_quake_check >= args.quake_seconds):
                 last_quake_check = now
