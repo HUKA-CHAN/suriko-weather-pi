@@ -1,6 +1,7 @@
 import shutil
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -193,35 +194,75 @@ QUAKE_JSON = [
 ]
 
 
-WARNING_JSON = {
-    "reportDatetime": "2026-12-31T23:10:00+09:00",
-    "publishingOffice": "銚子地方気象台",
-    "headlineText": "千葉県では、強風や高波に注意してください。",
-    "areaTypes": [
-        {"areas": [
-            {"code": "120010", "warnings": [
-                {"code": "15", "status": "継続"},
-                {"code": "03", "status": "発表"},
-                {"code": "20", "status": "解除"}]},
-            {"code": "120020", "warnings": [
-                {"code": "16", "status": "発表"}]},
-            {"code": "120030", "warnings": [
-                {"code": "00", "status": "発表警報・注意報はなし"}]},
-        ]},
-        {"areas": [
-            {"code": "1210000", "warnings": [
-                {"code": "14", "status": "発表"},
-                {"code": "15", "status": "継続"}]},
-            {"code": "1220200", "warnings": [
-                {"code": "16", "status": "発表"}]},
-        ]},
-    ],
-}
+WARNING_NOW = datetime(2027, 1, 1, 0, 30,
+                       tzinfo=timezone(timedelta(hours=9)))
 
+# r8形式: 現象ごとの電文配列。解除・発表なし・古い電文が混ざる。
+WARNING_JSON = [
+    {
+        "reportDatetime": "2026-12-31T23:10:00+09:00",
+        "publishingOffice": "銚子地方気象台",
+        "headlineText": "千葉県では、強風に注意してください。",
+        "dataTypeCode": "VPWW58",
+        "warning": {
+            "class10Items": [
+                {"areaCode": "120010", "kinds": [
+                    {"code": "15", "status": "継続"}]},
+                {"areaCode": "120020", "kinds": [
+                    {"status": "発表警報・注意報はなし"}]},
+                {"areaCode": "120030", "kinds": [
+                    {"status": "発表警報・注意報はなし"}]},
+            ],
+            "class20Items": [
+                {"areaCode": "1210000", "kinds": [
+                    {"code": "14", "status": "発表"},
+                    {"code": "15", "status": "継続"}]},
+                {"areaCode": "1220200", "kinds": [
+                    {"code": "15", "status": "継続"}]},
+            ],
+        },
+    },
+    {
+        "reportDatetime": "2026-12-31T22:00:00+09:00",
+        "publishingOffice": "銚子地方気象台",
+        "headlineText": "千葉県では、大雨に注意してください。",
+        "dataTypeCode": "VPWW55",
+        "warning": {
+            "class10Items": [
+                {"areaCode": "120010", "kinds": [
+                    {"code": "03", "status": "発表"}]},
+                {"areaCode": "120020", "kinds": [
+                    {"code": "16", "status": "発表"}]},
+                {"areaCode": "120030", "kinds": [
+                    {"status": "発表警報・注意報はなし"}]},
+            ],
+            "class20Items": [
+                {"areaCode": "1210000", "kinds": [
+                    {"status": "発表警報・注意報はなし"}]},
+            ],
+        },
+    },
+    {
+        "reportDatetime": "2026-12-31T23:05:00+09:00",
+        "publishingOffice": "銚子地方気象台",
+        "headlineText": "注意報を解除します。",
+        "dataTypeCode": "VPWW61",
+        "warning": {
+            "class10Items": [
+                {"areaCode": "120010", "kinds": [
+                    {"code": "20", "status": "解除"}]},
+            ],
+            "class20Items": [
+                {"areaCode": "1210000", "kinds": [
+                    {"code": "20", "status": "解除"}]},
+            ],
+        },
+    },
+]
 
 class TestWarnings(unittest.TestCase):
     def test_parse_city_area_and_pref(self):
-        ws = parse_warnings(WARNING_JSON)
+        ws = parse_warnings(WARNING_JSON, now=WARNING_NOW)
         # 千葉市が主。解除は除き、深刻度順に並ぶ
         self.assertEqual([i.name for i in ws.city_items],
                          ["雷注意報", "強風注意報"])
@@ -229,6 +270,11 @@ class TestWarnings(unittest.TestCase):
         self.assertEqual([i.name for i in ws.area_items],
                          ["レベル3大雨警報", "強風注意報"])
         self.assertEqual(ws.max_severity, 1)  # 千葉市基準
+        self.assertFalse(ws.stale)
+        # 電文ごとの見出しを統合し、解除の見出しは混ぜない
+        self.assertIn("大雨に注意", ws.headline)
+        self.assertIn("強風に注意", ws.headline)
+        self.assertNotIn("解除", ws.headline)
         # 県内一覧は一次細分区域のみ（市町村は重ねない）
         self.assertIn(("北東部", "16"),
                       [(r, i.code) for r, i in ws.pref_items])
@@ -239,21 +285,43 @@ class TestWarnings(unittest.TestCase):
                            warning_severity("強風注意報"))
 
     def test_parse_none(self):
-        data = {**WARNING_JSON, "headlineText": "",
-                "areaTypes": [{"areas": [
-                    {"code": "120010", "warnings": [
-                        {"code": "00",
-                         "status": "発表警報・注意報はなし"}]}]},
-                    {"areas": [
-                        {"code": "1210000", "warnings": [
-                            {"code": "00",
-                             "status": "発表警報・注意報はなし"}]}]}]}
-        ws = parse_warnings(data)
+        data = [{
+            "reportDatetime": "2026-12-31T23:10:00+09:00",
+            "publishingOffice": "銚子地方気象台",
+            "headlineText": "注意報を解除します。",
+            "warning": {
+                "class10Items": [
+                    {"areaCode": "120010", "kinds": [
+                        {"status": "発表警報・注意報はなし"}]}],
+                "class20Items": [
+                    {"areaCode": "1210000", "kinds": [
+                        {"code": "20", "status": "解除"}]}],
+            },
+        }]
+        ws = parse_warnings(data, now=WARNING_NOW)
         self.assertEqual(ws.city_items, [])
+        self.assertEqual(ws.headline, "")
+        self.assertFalse(ws.stale)
         self.assertEqual(ws.max_severity, 0)
 
+    def test_parse_stale_reports_are_not_shown_as_active(self):
+        # 最新電文から48時間を過ぎたら、発表中として出さない
+        fresh = parse_warnings(
+            WARNING_JSON,
+            now=WARNING_NOW + timedelta(hours=46))
+        self.assertFalse(fresh.stale)
+        self.assertTrue(fresh.city_items)
+        stale = parse_warnings(
+            WARNING_JSON,
+            now=WARNING_NOW + timedelta(hours=49))
+        self.assertTrue(stale.stale)
+        self.assertEqual(stale.city_items, [])
+        self.assertEqual(stale.area_items, [])
+        self.assertEqual(stale.pref_items, [])
+        self.assertEqual(stale.headline, "")
+        self.assertEqual(render_warnings(stale).size, (WIDTH, HEIGHT))
     def test_render_warnings_and_page_order(self):
-        ws = parse_warnings(WARNING_JSON)
+        ws = parse_warnings(WARNING_JSON, now=WARNING_NOW)
         none_ws = sample_warnings()
         none_ws.city_items = []
         none_ws.area_items = []
@@ -590,6 +658,25 @@ class TestEncodeAndFileTransport(unittest.TestCase):
             data = dump.read_bytes()
             self.assertGreater(len(data), len(frame.sample))
             self.assertEqual(data[:len(P.PING)], P.PING)
+
+class TestBadgeCentering(unittest.TestCase):
+    def test_warning_badge_text_centered(self):
+        # 警報バッジの文字はインク範囲がバッジ中央に来る
+        # （アセンダ基準で置くと下にずれる回帰の防止。震度バッジと同じ）
+        def ink_center(img, box):
+            px = img.load()
+            pts = [(x, y) for y in range(box[1], box[3] + 1)
+                   for x in range(box[0], box[2] + 1)
+                   if min(px[x, y]) > 180]  # 白文字の芯だけ拾う
+            self.assertTrue(pts)
+            return ((min(p[0] for p in pts) + max(p[0] for p in pts)) / 2,
+                    (min(p[1] for p in pts) + max(p[1] for p in pts)) / 2)
+
+        # 警報: 1行目バッジは x 17〜69 / y 85〜104（中心 43, 94.5）
+        warning = render_warnings(sample_warnings())
+        cx, cy = ink_center(warning, (17, 85, 69, 104))
+        self.assertAlmostEqual(cx, 43, delta=1.0)
+        self.assertAlmostEqual(cy, 94.5, delta=1.0)
 
 
 if __name__ == "__main__":

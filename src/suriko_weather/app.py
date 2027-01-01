@@ -95,8 +95,19 @@ def _load_warnings(args):
     if args.sample:
         return sample_warnings()
     try:
-        return fetch_warnings(args.office_code, args.area_code,
-                              args.city_code, args.city_name)
+        warnings = fetch_warnings(args.office_code, args.area_code,
+                                  args.city_code, args.city_name)
+        if warnings.stale:
+            print("警報・注意報が古いため表示しません: "
+                  f"最新電文 {warnings.report_time:%Y-%m-%d %H:%M}",
+                  file=sys.stderr)
+        else:
+            names = "、".join(i.name for i in warnings.city_items)
+            print("警報・注意報: "
+                  f"{warnings.report_time:%Y-%m-%d %H:%M}発表 "
+                  f"{args.city_name} {names or '発表なし'}",
+                  file=sys.stderr)
+        return warnings
     except Exception as e:
         print(f"警報・注意報の取得に失敗: {e}", file=sys.stderr)
         return None

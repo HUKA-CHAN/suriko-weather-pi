@@ -245,11 +245,19 @@ def sample_forecast(now: datetime | None = None) -> Forecast:
 
 
 # --- 警報・注意報 ---------------------------------------------------------
-# 出典データ: https://www.jma.go.jp/bosai/warning/data/warning/{office}.json
-# areaTypes[0] が一次細分区域（北西部など）、[1] が市町村等（千葉市など）。
+# 出典データ: https://www.jma.go.jp/bosai/warning/data/r8/{office}.json
+# 2026-05-29 の運用切替後の形式で、大雨・土砂・暴風・波浪などの
+# 電文ごとに1要素の配列。各電文の warning.class10Items が一次細分区域
+# （北西部など）、class20Items が市町村等（千葉市など）。
+# 旧 warning/data/warning/ は2026-05-28で更新が止まったまま
+# HTTP 200を返すため使わない。
 # コード対応は気象庁「警戒レベル等対応コード表」に従う
 # （2026-05-29 の運用切替後のレベル付き名称）。
-WARNING_URL = "https://www.jma.go.jp/bosai/warning/data/warning/{office}.json"
+WARNING_URL = "https://www.jma.go.jp/bosai/warning/data/r8/{office}.json"
+# 最新電文がこれより古い場合は、取得先の更新停止を疑って表示しない。
+# 警報・注意報は変化がないと電文が更新されないため、短すぎると
+# 静かな日を誤って「古い情報」にしてしまう。48時間はその余裕。
+WARNING_MAX_AGE_HOURS = 48
 
 WARNING_NAMES = {
     "02": "暴風雪警報", "03": "レベル3大雨警報", "04": "洪水警報",
@@ -314,6 +322,9 @@ class Warnings:
     area_items: list[WarningItem] = field(default_factory=list)
     # 県内全域の和集合（区域名つき。千葉市に無くても県内にあるもの用）
     pref_items: list[tuple[str, WarningItem]] = field(default_factory=list)
+    # 最新電文が古すぎる（取得先の更新停止の疑い）。このとき項目は空で、
+    # 描画側は「取得できません／古い情報」を出す。
+    stale: bool = False
 
     @property
     def max_severity(self) -> int:
@@ -321,11 +332,15 @@ class Warnings:
         return max((i.severity for i in items), default=0)
 
 
-def _warning_items(area: dict) -> list[WarningItem]:
+def _warning_items(kinds: list) -> list[WarningItem]:
+    """電文1件分の kinds から、発表中のものだけを取り出す。"""
     items = []
-    for w in area.get("warnings", []):
+    for w in kinds or []:
+        if not isinstance(w, dict):
+            continue
         code = str(w.get("code", ""))
         status = str(w.get("status", ""))
+        # codeなし・00は「発表警報・注意報はなし」。解除も発表中ではない。
         if code in ("", "00") or status == "解除" or "はなし" in status:
             continue
         name = WARNING_NAMES.get(code, f"警報・注意報（コード{code}）")
@@ -334,34 +349,100 @@ def _warning_items(area: dict) -> list[WarningItem]:
     return items
 
 
-def parse_warnings(data: dict, area_code: str = "120010",
+def parse_warnings(data: list, area_code: str = "120010",
                    city_code: str = "1210000",
-                   city_name: str = "千葉市") -> Warnings:
-    """警報・注意報JSONを Warnings に変換する。"""
+                   city_name: str = "千葉市",
+                   now: datetime | None = None,
+                   max_age_hours: float = WARNING_MAX_AGE_HOURS) -> Warnings:
+    """警報・注意報JSON（r8形式の電文配列）を Warnings に変換する。
+
+    電文は現象ごとに分かれているため、全電文を統合する。同じ区域・
+    同じコードが複数電文に出たら、発表時刻の新しい方を採用する。
+    解除と「発表警報・注意報はなし」は発表中として扱わない。
+
+    最新電文が max_age_hours より古い場合は stale=True とし、項目を
+    空にする。取得先が更新停止したまま古い警報を「発表中」と
+    出し続けないため。
+    """
+    if not isinstance(data, list) or not data:
+        raise ValueError("警報・注意報JSONが電文配列ではありません")
+    reports = [(_dt(r["reportDatetime"]), r) for r in data
+               if isinstance(r, dict) and r.get("reportDatetime")]
+    if not reports:
+        raise ValueError("警報・注意報JSONに発表時刻がありません")
+    latest_time, latest_report = max(reports, key=lambda x: x[0])
+    now = now or datetime.now(JST)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=JST)
+    stale = now - latest_time > timedelta(hours=max_age_hours)
+
     ws = Warnings(
-        office_name=data.get("publishingOffice", ""),
-        report_time=_dt(data["reportDatetime"]),
-        headline=(data.get("headlineText") or "").strip(),
+        office_name=latest_report.get("publishingOffice", ""),
+        report_time=latest_time,
         city_name=city_name,
         area_name=WARNING_AREA_NAMES.get(area_code, ""),
+        stale=stale,
     )
-    seen_pref: set[tuple[str, str]] = set()
-    for area_type in data.get("areaTypes", []):
-        for area in area_type.get("areas", []):
-            code = str(area.get("code", ""))
-            items = _warning_items(area)
-            if code == city_code:
-                ws.city_items = items
-            if code == area_code:
-                ws.area_items = items
-            # 一次細分区域（6桁）だけを県内一覧に使う
-            if len(code) == 6:
-                region = WARNING_AREA_NAMES.get(code, code)
-                for item in items:
-                    if (region, item.code) not in seen_pref:
-                        seen_pref.add((region, item.code))
-                        ws.pref_items.append((region, item))
-    ws.pref_items.sort(key=lambda p: (-p[1].severity, p[1].code, p[0]))
+    if stale:
+        return ws
+
+    # code -> (発表時刻, 項目, 見出し文)
+    city_by_code: dict[str, tuple[datetime, WarningItem, str]] = {}
+    area_by_code: dict[str, tuple[datetime, WarningItem, str]] = {}
+    pref_by_key: dict[tuple[str, str],
+                      tuple[datetime, WarningItem, str]] = {}
+
+    def put(store, key, value):
+        old = store.get(key)
+        if old is None or value[0] >= old[0]:
+            store[key] = value
+
+    for report_time, report in reports:
+        headline = (report.get("headlineText") or "").strip()
+        warning = report.get("warning") or {}
+        for item in warning.get("class10Items", []) or []:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("areaCode", ""))
+            region = WARNING_AREA_NAMES.get(code, code)
+            for warning_item in _warning_items(item.get("kinds", [])):
+                value = (report_time, warning_item, headline)
+                put(pref_by_key, (region, warning_item.code), value)
+                if code == area_code:
+                    put(area_by_code, warning_item.code, value)
+        for item in warning.get("class20Items", []) or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("areaCode", "")) != city_code:
+                continue
+            for warning_item in _warning_items(item.get("kinds", [])):
+                put(city_by_code, warning_item.code,
+                    (report_time, warning_item, headline))
+
+    city_values = sorted(city_by_code.values(),
+                         key=lambda v: (-v[1].severity, v[1].code))
+    area_values = sorted(area_by_code.values(),
+                         key=lambda v: (-v[1].severity, v[1].code))
+    pref_values = sorted(
+        ((region, value) for (region, _), value in pref_by_key.items()),
+        key=lambda p: (-p[1][1].severity, p[1][1].code, p[0]))
+    ws.city_items = [v[1] for v in city_values]
+    ws.area_items = [v[1] for v in area_values]
+    ws.pref_items = [(region, v[1]) for region, v in pref_values]
+
+    active_values = city_values + area_values + [v for _, v in pref_values]
+    if active_values:
+        ws.report_time = max(v[0] for v in active_values)
+        # 見出しは、千葉市・一次細分区域に効いている電文のものを
+        # 発表順に並べる。解除だけの見出しは発表中表示に混ぜない。
+        headlines = []
+        for report_time, _, headline in sorted(
+                city_values + area_values, key=lambda v: v[0]):
+            if (headline and headline not in headlines
+                    and "解除" not in headline
+                    and "はなし" not in headline):
+                headlines.append(headline)
+        ws.headline = "".join(headlines)
     return ws
 
 
@@ -371,7 +452,6 @@ def fetch_warnings(office_code: str = "120000", area_code: str = "120010",
     return parse_warnings(
         _get_json(WARNING_URL.format(office=office_code), timeout),
         area_code, city_code, city_name)
-
 
 def sample_warnings(now: datetime | None = None) -> Warnings:
     """ネットなし・テスト用のサンプル（実在の発表ではない）。"""

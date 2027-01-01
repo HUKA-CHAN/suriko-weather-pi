@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -77,8 +78,14 @@ def _wrap(draw, text: str, font, max_w: int) -> list[str]:
     lines, cur = [], ""
     for ch in text:
         if _text_w(draw, cur + ch, font) > max_w and cur:
-            lines.append(cur.strip())
-            cur = ch
+            if ch in "。、！？）」』" and len(cur.strip()) > 1:
+                # 句読点が行頭に来ないよう、直前の1文字と一緒に送る
+                stripped = cur.strip()
+                lines.append(stripped[:-1])
+                cur = stripped[-1] + ch
+            else:
+                lines.append(cur.strip())
+                cur = ch
         else:
             cur += ch
     if cur.strip():
@@ -911,7 +918,10 @@ def _ink_mask(font, text: str):
     core = font.getmask(text)
     mask = Image.new("L", core.size)
     mask.putdata(list(core))
-    return mask, mask.getbbox()
+    # 淡い縁取りだけの行・列（漢字の下端など）は範囲に入れない。
+    # 入れると実インクが1pxほど上に寄って見える
+    ink = mask.point(lambda a: 255 if a > 32 else 0).getbbox()
+    return mask, ink
 
 
 def _draw_centered_ink(draw, cx: float, cy: float, text: str, font,
@@ -920,8 +930,9 @@ def _draw_centered_ink(draw, cx: float, cy: float, text: str, font,
     mask, ink = _ink_mask(font, text)
     if ink is None:
         return
-    x = round(cx - (ink[0] + ink[2]) / 2)
-    y = round(cy - (ink[1] + ink[3]) / 2)
+    # round() の銀行丸めだと .5 のとき偶数側へ寄り1pxずれるため四捨五入
+    x = math.floor(cx - (ink[0] + ink[2]) / 2 + 0.5)
+    y = math.floor(cy - (ink[1] + ink[3]) / 2 + 0.5)
     draw.bitmap((x, y), mask, fill=fill)
 
 
@@ -1331,14 +1342,18 @@ def render_warnings(ws: Warnings | None) -> Image.Image:
     img = Image.new("RGB", (WIDTH, HEIGHT), BG)
     d = ImageDraw.Draw(img)
     severity = ws.max_severity if ws else 0
-    header = (_WARNING_COLORS[severity][0] if ws else (52, 66, 84))
+    header = (_WARNING_COLORS[severity][0]
+              if ws is not None and not ws.stale else (52, 66, 84))
     d.rectangle([0, 0, WIDTH, 44], fill=header)
     _center(d, 7, "警報・注意報", _font(21))
 
-    if ws is None:
-        _center(d, 104, "警報・注意報を", _font(18))
-        _center(d, 132, "取得できません", _font(18))
-        _center(d, 168, "次の更新で再試行します", _font(13), MUTED)
+    if ws is None or ws.stale:
+        _center(d, 96, "警報・注意報を", _font(18))
+        _center(d, 124, "取得できません", _font(18))
+        if ws is not None and ws.stale:
+            _center(d, 156, "古い情報のため", _font(15), ACCENT)
+            _center(d, 180, "表示していません", _font(15), ACCENT)
+        _center(d, 214, "次の更新で再試行します", _font(13), MUTED)
         _draw_moka(img, 208, 260, 42)
         d = ImageDraw.Draw(img)
         d.text((32, 268), "出典:気象庁", font=_font(11), fill=MUTED)
@@ -1377,8 +1392,10 @@ def render_warnings(ws: Warnings | None) -> Image.Image:
             d.rounded_rectangle([12, y, 228, y + 25], radius=8, fill=PANEL)
             d.rounded_rectangle([17, y + 3, 17 + 52, y + 22], radius=6,
                                 fill=badge)
-            _center_at(d, 17 + 26, y + 5, item.kind_label, _font(12),
-                       (255, 255, 255))
+            # バッジ内はインク範囲を中央に合わせる（アセンダ基準だと
+            # 文字が下に寄って見える。震度バッジと同じ手法）
+            _draw_centered_ink(d, 17 + 26, y + 12.5, item.kind_label,
+                               _font(12), (255, 255, 255))
             name_font = _fit_font(d, item.name, (17, 16, 15, 14), 108)
             d.text((76, y + 3), item.name, font=name_font, fill=FG)
             if item.status:
