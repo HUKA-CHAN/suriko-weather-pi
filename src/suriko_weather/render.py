@@ -428,23 +428,32 @@ def render_forecast_page(fc: Forecast, mode: str = "pop",
     title = f"{label} {target:%d日}({'月火水木金土日'[target.weekday()]})"
     _center(d, 26, title.strip(), _font(20))
     hi, lo, temp_point = _day_temps(fc, target)
+    text = day.weather.replace("　", " ").strip() if day else ""
+    font, lines = (_weather_text_layout(d, text, WIDTH - 28)
+                   if text else (None, []))
+    two_lines = len(lines) > 1
+    # 最低気温（青）は最高気温（赤）の右に並べ、縦に積まない。
+    # 空いた縦スペースに予報文2行を収め、時系列パネル（y=172）に
+    # 被らないようにする（以前は2行目がパネル上端に被っていた）。
     if day:
-        draw_weather_icon(d, day.weather_code, 62, 96, 30, day.weather)
-    if hi:
-        _right(d, 212, 54, f"{hi}°", _font(40), RED)
+        draw_weather_icon(d, day.weather_code, 62,
+                          92 if two_lines else 96,
+                          28 if two_lines else 30, day.weather)
     if lo:
-        _right(d, 212, 98, f"{lo}°", _font(30), BLUE)
-    if day:
-        text = day.weather.replace("　", " ").strip()
-        font, lines = _weather_text_layout(d, text, WIDTH - 28)
-        if len(lines) == 1:
+        _right(d, 228, 64, f"{lo}°", _font(30), BLUE)
+    if hi:
+        hi_right = 228
+        if lo:
+            hi_right -= _text_w(d, f"{lo}°", _font(30)) + 8
+        _right(d, hi_right, 54, f"{hi}°", _font(40), RED)
+    if lines:
+        if not two_lines:
             _center(d, 140, lines[0], font)
         else:
-            # 2行はパネル（y=172）の上に収まるよう少し上から並べる
-            y = 136
+            y = 124
             for line in lines:
                 _center(d, y, line, font)
-                y += font.size + 3
+                y += font.size + 2
     # 3時間ごとのパネル。今日は現在時刻の枠から24時間分を並べ、
     # 翌日にまたがる枠は「翌」付きで示す。明日は暦日の0〜21時。
     d.rounded_rectangle([10, 172, 230, 242], radius=12, fill=PANEL)

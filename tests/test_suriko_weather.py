@@ -394,16 +394,21 @@ class TestQuake(unittest.TestCase):
         font, lines = _weather_text_layout(draw, "晴れ 時々 くもり",
                                            WIDTH - 28)
         self.assertEqual(lines, ["晴れ 時々 くもり"])
-        # 実描画でも予報文の帯（y=132〜171）の文字が左右14px内側に収まる
+        # 実描画でも予報文の帯（y=120〜162）の文字が左右14px内側に収まる
         fc = sample_forecast()
         fc.days[0].weather = long_text.replace(" ", "　")
         img = render_forecast_page(fc, "pop")
         px = img.load()
-        xs = [x for y in range(132, 172) for x in range(WIDTH)
+        xs = [x for y in range(120, 163) for x in range(WIDTH)
               if sum(px[x, y]) > 500]
         self.assertTrue(xs)
         self.assertGreaterEqual(min(xs), 13)
         self.assertLessEqual(max(xs), WIDTH - 14)
+        # 2行目と時系列パネル（y=172）の間には余白がある
+        # （2027-01-01に2行目がパネル上端へ被った回帰の防止）
+        gap = [sum(px[x, y]) for y in range(163, 172)
+               for x in range(WIDTH)]
+        self.assertLess(max(gap), 100)
 
 
 P2P_JSON = [
